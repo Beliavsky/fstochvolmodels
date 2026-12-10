@@ -123,7 +123,7 @@ module svm_pde_jumps
    public :: new_translation_jump, new_exponential_jump_kernel, new_exponential_jump_process
    public :: apply_common_exponential_jump, log_forward_jump_compensator, strang_split_step
    public :: poisson_weights, pdtrc, poisson_pmf, poisson_isf, build_forward_translation, diffusion_step_iface
-   public :: expm1_exact
+   public :: expm1_exact, igam
 
 contains
 

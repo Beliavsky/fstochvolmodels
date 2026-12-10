@@ -19,6 +19,7 @@ SECTION is one of
     products    payoffs, accumulator state and PDE quotes, barrier monitoring, BRC marks
     solvers     LogSV affine expansion with the stiff BDF solver and the semi-analytic fixed point
     fitters     LSV projection, fixed point and parametric calibration, Dupire, market pipeline, sparse local vol
+    rough       rough LogSV: classical PDE, history solver, multilevel, kernels, split-step simulation
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -1113,6 +1114,138 @@ def section_fitters():
     put("fit_sparse", np.r_[sl.surface.values.ravel(), sl.residual_iv_bp, sl.refined_iv_bp, sl.time_grid[-2:]])
 
 
+def section_rough():
+    import time
+    from scipy.special import roots_legendre
+    from stochvolmodels.models.rough_logsv.params import RoughLogSvParams, RoughKernel
+    from stochvolmodels.models.rough_logsv import _classical_pde as cp
+    from stochvolmodels.models.rough_logsv.history import (
+        prepare_history, simulate_history, conditional_payoffs, raw_forward, exact_linear_discrete_moments)
+    from stochvolmodels.models.rough_logsv.multilevel import (
+        brownian_bridge, summarize_replicates, RoughMCConfig, DiscretePdeControl)
+    from stochvolmodels.models.rough_logsv.rough_kernel import (error_l2, error_l2_optimal_weights, european_rule)
+    from stochvolmodels.models.rough_logsv.kernel_fit import (
+        fractional_moment_targets, markov_moment_targets, kernel_mass_errors, max_time_step, max_weight_sum, MomentKey)
+    from stochvolmodels.models.rough_logsv.split_simulation import (
+        simulate_split_step, log_spot_full_combined, drift_ode_solve3)
+    from stochvolmodels.pricers.rough_logsv_pricer import RoughLogSVPricer, ClassicalPdeConfig
+    from stochvolmodels.pricers.logsv_pricer import (
+        rough_logsv_mc_chain_pricer_split_step, rough_logsv_mc_chain_pricer_fixed_randoms)
+
+    for n in (9, 64):
+        x, w = roots_legendre(n)
+        put(f"rough_legendre_{n}", np.r_[x, w])
+    prm = RoughLogSvParams(sigma0=0.4, theta=0.35, kappa1=2.0, kappa2=2.5, beta=0.2, epsilon=0.9, H=0.5)
+    model = cp.from_row(prm)
+    z = 0.5 - 1j * np.array([0.0, 0.7, 3.0, 11.0])
+    for form in ("direct", "gauge"):
+        tr = cp.transforms(model, z, np.array([7, 30]), subdivisions=20, halfwidth=3, per_day=4, formulation=form)
+        put(f"rough_transforms_{form}", np.r_[tr.real.ravel(), tr.imag.ravel()])
+    chain = OptionChain(ttms=np.array([7, 30]) / 365, forwards=np.array([100.0, 101.0]), discfactors=np.array([0.999, 0.995]),
+                        strikes_ttms=(np.array([95.0, 100.0, 105.0]), np.array([90.0, 101.0, 112.0])),
+                        optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "C", "C"])), ids=np.array(["1w", "1m"]))
+    pde = RoughLogSVPricer(pde_config=ClassicalPdeConfig(subdivisions=20, halfwidth=3.0, steps_per_day=4, degree=64,
+                                                         cutoff=64.0))
+    put("rough_pde_prices", flat(pde.price_chain(chain, prm)))
+    cvol = RoughLogSvParams(sigma0=0.3, theta=0.3, kappa1=0.0, kappa2=0.0, beta=0.0, epsilon=0.0, H=0.3)
+    put("rough_const_prices", flat(RoughLogSVPricer().price_chain(chain, cvol)))
+
+    rp = RoughLogSvParams(sigma0=0.4, theta=0.35, kappa1=2.0, kappa2=2.5, beta=0.2, epsilon=0.9, H=0.3)
+    kern = RoughKernel((0.5, 8.0, 120.0), (0.6, 0.5, 0.4), 0.3)
+    prep = prepare_history(rp, kern, 1 / (365 * 8))
+    put("rough_prep", np.r_[np.abs(prep["r"]), prep["lam"], np.abs(prep["qstar"]), prep["sigma_bar"], prep["decay"],
+                            np.sort(np.abs(np.linalg.eigvalsh(prep["reward"])))])
+    rs = np.random.RandomState(5)
+    normal = rs.standard_normal((8 * 30, 6))
+    out, low = simulate_history(prep, normal, np.array([8 * 7, 8 * 30]))
+    put("rough_history", np.r_[out[:3].ravel(), low])
+    pays = conditional_payoffs(out[0], out[1], rp.rho, np.array([0.9, 1.0, 1.1])[:, None, None],
+                               np.array([False, True, True])[:, None, None])
+    put("rough_payoffs", np.r_[pays.ravel(), raw_forward(out[0], out[1], rp.rho).ravel()])
+    lin = RoughLogSvParams(sigma0=0.4, theta=0.35, kappa1=2.0, kappa2=0.0, beta=0.2, epsilon=0.9, H=0.3)
+    prep0 = prepare_history(lin, kern, 1 / (365 * 8), tilt=0.0)
+    put("rough_moments", exact_linear_discrete_moments(prep0, np.array([8, 56, 240])).ravel())
+    zb = np.random.RandomState(9).standard_normal((3, 16))
+    put("rough_bridge", brownian_bridge(zb).ravel())
+    lv = np.random.RandomState(3).standard_normal((2, 4, 3)) * 0.01
+    sm = np.random.RandomState(4).standard_normal((4, 3)) * 0.001
+    fw = 1 + np.random.RandomState(6).standard_normal((4, 2)) * 0.0005
+    summ = summarize_replicates(lv, sm, fw, np.array([0.0001, 0.0, 0.0002]))
+    put("rough_summary", np.r_[summ["price"], summ["standard_error"], summ["price_halfwidth"], summ["time_halfwidth"],
+                               summ["smoothing_halfwidth"], summ["raw_forward"], summ["raw_forward_halfwidth"]])
+
+    # multilevel prices (statistical): classical-PDE control means with zero validation error
+    days = np.array([7, 30])
+    strikes = np.array([0.95, 1.0, 1.05, 0.9, 1.0, 1.1])
+    calls = np.array([False, True, True, False, True, True])
+    expiry = np.array([0, 0, 0, 1, 1, 1])
+    cparams = RoughLogSvParams(sigma0=0.4, theta=0.35, kappa1=2.0, kappa2=2.5, beta=0.2, epsilon=0.9, H=0.5)
+    u, w = cp.contour(64, 64.0)
+    trc = cp.transforms(cp.from_row(cparams), 0.5 - 1j * u, days, subdivisions=20, halfwidth=3, per_day=4)
+    means = np.array([cp.calls(u, w, trc[e], [k])[0] - (0 if c else 1 - k) for e, k, c in zip(expiry, strikes, calls)])
+    control = DiscretePdeControl(cparams, tuple(days), tuple(expiry), tuple(strikes), tuple(calls), tuple(means),
+                                 tuple([0.002] * 6), tuple((0.0, 0.0) for _ in range(6)), steps_per_day=16)
+    cfg = RoughMCConfig(grids=(32, 64), pairs=(64, 32), replicates=4, raw_pairs=32, chunk_pairs=32)
+    comparison = RoughKernel((0.6, 9.0, 110.0), (0.6, 0.5, 0.4), 0.3)
+    mc_chain = OptionChain(ttms=days / 365, forwards=np.array([1.0, 1.0]), discfactors=np.array([1.0, 1.0]),
+                           strikes_ttms=(strikes[:3], strikes[3:]),
+                           optiontypes_ttms=(np.where(calls[:3], "C", "P"), np.where(calls[3:], "C", "P")),
+                           ids=np.array(["1w", "1m"]))
+    t0 = time.time()
+    res = RoughLogSVPricer(kern, comparison, cfg, control).price_chain_result(mc_chain, rp)
+    print("multilevel time", time.time() - t0)
+    put("rough_control_means", means)
+    put("rough_multilevel", np.r_[res.normalized_summary["price"], res.normalized_summary["price_halfwidth"]])
+
+    # kernel tools
+    nodes = np.array([0.7, 9.0, 140.0])
+    weights = np.array([0.5, 0.45, 0.6])
+    err, grad = error_l2(0.2, nodes, weights, 1.0, output="gradient")
+    put("rough_error_l2", np.r_[err, grad])
+    e1, g1, w1 = error_l2_optimal_weights(0.2, 1.0, nodes.copy(), output="gradient")
+    put("rough_error_opt", np.r_[e1, g1, w1])
+    e1, g1, w1 = error_l2_optimal_weights(0.2, 1.0, np.array([2.0]), output="gradient")
+    put("rough_error_opt1", np.r_[e1, g1, w1])
+    for h, n in ((0.1, 2), (0.3, 3)):
+        xe, we = european_rule(h, n, 1.0)
+        put(f"rough_european_{h}_{n}", np.r_[xe, we])
+    tg = fractional_moment_targets(0.2, 0.5, 0.5, 2.0, 0.5, maturities=(0.25, 1.0), n_grid=200)
+    put("rough_fractional_targets", np.r_[[tg[k] for k in MomentKey]].ravel())
+    mt = markov_moment_targets(nodes, weights, 0.5, 0.5, 2.0, 0.5, maturities=(0.25, 1.0))
+    put("rough_markov_targets", np.r_[[mt[k] for k in MomentKey]].ravel())
+    put("rough_mass_errors", list(kernel_mass_errors(nodes, weights, 0.2, 1.0)) +
+        [max_time_step(1.5, 0.8), max_weight_sum(0.8, 1 / 365)])
+
+    # split-step simulation
+    sp_nodes = np.array([0.5, 8.0, 120.0]); sp_w = np.array([0.6, 0.5, 0.4])
+    npath = 8
+    grid = np.linspace(0.0, 0.1, 37)
+    rz = np.random.RandomState(12)
+    z0 = rz.standard_normal((36, npath)); z1 = rz.standard_normal((36, npath))
+    v0 = np.full(3, 0.4 / sp_w.sum())
+    vec = lambda a: np.repeat(a[:, None], npath, axis=1)
+    vt = np.hypot(0.2, 0.9); rho = 0.2 / vt
+    paths = simulate_split_step(vec(sp_nodes), vec(sp_w), vec(v0), 0.35, 2.0, 2.5, 0.0, vec(v0), rho, vt, grid, npath, z0, z1)
+    put("rough_split", np.r_[paths.log_spot, paths.qvar, paths.jump, paths.factors.ravel(), paths.n_fallback, paths.n_floor])
+    ls, vol, qv = log_spot_full_combined(vec(sp_nodes), vec(sp_w), vec(v0), 0.35, 2.0, 2.5, 0.0, vec(v0), rho, vt, grid,
+                                         npath, z0, z1)
+    put("rough_combined", np.r_[ls.ravel(), qv.ravel(), vol.ravel()])
+    put("rough_drift3", drift_ode_solve3(vec(sp_nodes), vec(v0), 0.35, 2.0, 2.5, vec(v0) * 1.1, vec(sp_w), 0.01).ravel())
+    rchain = OptionChain(ttms=np.array([0.05, 0.1]), forwards=np.array([100.0, 100.0]), discfactors=np.array([1.0, 0.999]),
+                         strikes_ttms=(np.array([95.0, 100.0, 105.0]), np.array([90.0, 100.0, 110.0])),
+                         optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "C", "C"])), ids=np.array(["a", "b"]))
+    zz0 = np.random.RandomState(21).standard_normal((36, 400)); zz1 = np.random.RandomState(22).standard_normal((36, 400))
+    grids = [np.linspace(0.0, 0.05, 19), np.linspace(0.0, 0.1, 37)]
+    pr, se = rough_logsv_mc_chain_pricer_split_step(rchain.ttms, rchain.forwards, rchain.discfactors, rchain.strikes_ttms,
+                                                     rchain.optiontypes_ttms, zz0, zz1, 0.4, 0.35, 2.0, 2.5, 0.2, 0.9,
+                                                     sp_w, sp_nodes, grids)
+    put("rough_split_chain", np.r_[flat(pr), flat(se)])
+    pr, se = rough_logsv_mc_chain_pricer_fixed_randoms(rchain.ttms, rchain.forwards, rchain.discfactors, rchain.strikes_ttms,
+                                                       rchain.optiontypes_ttms, zz0, zz1, 0.4, 0.35, 2.0, 2.5, 0.2, 0.9,
+                                                       sp_w, sp_nodes, grids)
+    put("rough_fixed_chain", np.r_[flat(pr), flat(se)])
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
@@ -1123,5 +1256,6 @@ if __name__ == "__main__":
          "discrete": section_discrete,
          "products": section_products,
          "solvers": section_solvers,
-         "fitters": section_fitters}[section]()
+         "fitters": section_fitters,
+         "rough": section_rough}[section]()
     print(f"wrote section {section} to {path}")

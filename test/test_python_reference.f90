@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters,rough}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,14 +40,14 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(14) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(15) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
                                               'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt', &
                                               'test/reference/python_regime.txt', 'test/reference/python_discrete.txt', &
                                               'test/reference/python_products.txt', 'test/reference/python_solvers.txt', &
-                                              'test/reference/python_fitters.txt']
+                                              'test/reference/python_fitters.txt', 'test/reference/python_rough.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -71,6 +71,7 @@ program test_python_reference
    call products_cases()
    call solver_cases()
    call fitter_cases()
+   call rough_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -1501,6 +1502,258 @@ contains
       call compare('fit_sparse', [sl%surface%values(1, :), sl%residual_iv_bp, sl%refined_iv_bp, &
                    sl%time_grid(size(sl%time_grid) - 1:)], 1e-5_dp, 2e-3_dp)
    end subroutine fitter_cases
+
+   !> numpy RandomState(seed).standard_normal((rows, cols)) in C order
+   function rs_normals(seed, rows, cols) result(z)
+      integer, intent(in) :: seed, rows, cols
+      real(dp) :: z(rows, cols)
+      type(rng_t) :: rng
+      integer :: i, j
+      call rng%seed(seed)
+      do i = 1, rows
+         do j = 1, cols
+            z(i, j) = rng%normal()
+         end do
+      end do
+   end function rs_normals
+
+   !> rough LogSV: classical PDE, history solver, multilevel, kernels and split-step simulation
+   subroutine rough_cases()
+      type(rough_logsv_params_t) :: prm, rp, lin, cvol, cparams
+      type(rough_kernel_t) :: kern, comparison
+      type(history_prep_t) :: prep, prep0
+      type(rough_logsv_pricer_t) :: pricer
+      type(rough_mc_config_t) :: cfg
+      type(discrete_pde_control_t) :: control
+      type(option_chain_t) :: chain, mc_chain, rchain
+      type(rough_pricing_result_t) :: res
+      type(rough_summary_t) :: summ
+      type(split_step_paths_t) :: paths
+      type(vec_t) :: grids(2)
+      type(vec_t), allocatable :: pr(:), se(:)
+      real(dp), allocatable :: x(:), w(:), out(:, :, :), v(:), u(:), cw(:), means(:), ls(:), vol(:, :), qv(:)
+      real(dp), allocatable :: xe(:), we(:), tg(:, :), mt(:, :), e1v(:), g(:), ref(:), init(:, :)
+      complex(dp), allocatable :: tr(:, :)
+      real(dp) :: low, err, e1, e2, lv(2, 4, 3), sm(4, 3), fw(4, 2), worst, z0(36, 8), z1(36, 8), zz0(36, 400), zz1(36, 400)
+      real(dp) :: tmp(1, 1)
+      logical :: ok, found
+      integer :: n, i, j, k, q
+      integer, parameter :: days(2) = [7, 30], expiry(6) = [1, 1, 1, 2, 2, 2]
+      real(dp), parameter :: strikes(6) = [0.95_dp, 1.0_dp, 1.05_dp, 0.9_dp, 1.0_dp, 1.1_dp]
+      logical, parameter :: calls(6) = [.false., .true., .true., .false., .true., .true.]
+      integer, parameter :: ns(2) = [9, 64]
+      real(dp), parameter :: pk(3) = [0.9_dp, 1.0_dp, 1.1_dp]
+      logical, parameter :: pc(3) = [.false., .true., .true.]
+      character(len=2), parameter :: nkeys(2) = ['9 ', '64']
+      do k = 1, 2
+         call gauss_legendre(ns(k), x, w)
+         call compare('rough_legendre_'//trim(nkeys(k)), [x, w], 1e-14_dp, 5e-15_dp)
+      end do
+      prm = rough_logsv_params_t(0.4_dp, 0.35_dp, 2.0_dp, 2.5_dp, 0.2_dp, 0.9_dp, 0.5_dp)
+      do k = 1, 2
+         tr = classical_transforms(classical_from_params(prm), cmplx(0.5_dp, -[0.0_dp, 0.7_dp, 3.0_dp, 11.0_dp], dp), &
+                                   [7, 30], 20, 3.0_dp, 4, gauge=(k == 2))
+         if (k == 1) then
+            call compare('rough_transforms_direct', [c_order(real(tr, dp)), c_order(aimag(tr))], 1e-12_dp, 1e-14_dp)
+         else
+            call compare('rough_transforms_gauge', [c_order(real(tr, dp)), c_order(aimag(tr))], 1e-12_dp, 1e-14_dp)
+         end if
+      end do
+      chain = new_option_chain([7.0_dp, 30.0_dp]/365.0_dp, [100.0_dp, 101.0_dp], [vec_t([95.0_dp, 100.0_dp, 105.0_dp]), &
+                               vec_t([90.0_dp, 101.0_dp, 112.0_dp])], [cvec_t(['P ', 'C ', 'C ']), cvec_t(['P ', 'C ', 'C '])], &
+                               discfactors=[0.999_dp, 0.995_dp])
+      pricer%pde_config = classical_pde_config_t(subdivisions=20, halfwidth=3.0_dp, steps_per_day=4, degree=64, cutoff=64.0_dp)
+      call compare('rough_pde_prices', flatten(pricer%price_chain(chain, prm)), 5e-11_dp, 1e-12_dp)
+      cvol = rough_logsv_params_t(0.3_dp, 0.3_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.3_dp)
+      call compare('rough_const_prices', flatten(pricer%price_chain(chain, cvol)), 1e-13_dp, 1e-13_dp)
+
+      rp = rough_logsv_params_t(0.4_dp, 0.35_dp, 2.0_dp, 2.5_dp, 0.2_dp, 0.9_dp, 0.3_dp)
+      kern = new_rough_kernel([0.5_dp, 8.0_dp, 120.0_dp], [0.6_dp, 0.5_dp, 0.4_dp], 0.3_dp)
+      prep = prepare_history(rp, kern, 1.0_dp/(365.0_dp*8))
+      block
+         real(dp), allocatable :: ev(:), vec(:, :)
+         call symmetric_eigen(prep%reward, ev, vec)
+         call compare('rough_prep', [abs(prep%r), prep%lam, abs(prep%qstar), prep%sigma_bar, prep%decay, &
+                      sort_abs(ev)], 1e-11_dp, 1e-14_dp)
+      end block
+      call simulate_history(prep, rs_normals(5, 240, 6), [56, 240], out, low)
+      v = [real(dp) ::]
+      do i = 1, 3
+         v = [v, c_order(out(i, :, :))]
+      end do
+      call compare('rough_history', [v, low], 1e-12_dp, 1e-15_dp)
+      v = [real(dp) ::]
+      do q = 1, 3
+         v = [v, c_order(conditional_payoffs(out(1, :, :), out(2, :, :), rp%rho(), pk(q), pc(q)))]
+      end do
+      call compare('rough_payoffs', [v, c_order(raw_forward(out(1, :, :), out(2, :, :), rp%rho()))], 1e-11_dp, 1e-14_dp)
+      lin = rough_logsv_params_t(0.4_dp, 0.35_dp, 2.0_dp, 0.0_dp, 0.2_dp, 0.9_dp, 0.3_dp)
+      prep0 = prepare_history(lin, kern, 1.0_dp/(365.0_dp*8), tilt=0.0_dp)
+      call compare('rough_moments', c_order(exact_linear_discrete_moments(prep0, [8, 56, 240])), 1e-12_dp, 1e-15_dp)
+      call compare('rough_bridge', c_order(brownian_bridge(rs_normals(9, 3, 16))), 1e-14_dp, 1e-15_dp)
+      block
+         real(dp) :: a(24), b(12), c(8)
+         a = reshape(rs_normals(3, 1, 24), [24])*0.01_dp
+         b = reshape(rs_normals(4, 1, 12), [12])*0.001_dp
+         c = 1.0_dp + reshape(rs_normals(6, 1, 8), [8])*0.0005_dp
+         do i = 1, 2
+            do j = 1, 4
+               lv(i, j, :) = a((i - 1)*12 + (j - 1)*3 + 1:(i - 1)*12 + j*3)
+            end do
+         end do
+         sm = transpose(reshape(b, [3, 4]))
+         fw = transpose(reshape(c, [2, 4]))
+      end block
+      summ = summarize_replicates(lv, sm, fw, [0.0001_dp, 0.0_dp, 0.0002_dp])
+      call compare('rough_summary', [summ%price, summ%standard_error, summ%price_halfwidth, summ%time_halfwidth, &
+                   summ%smoothing_halfwidth, summ%raw_forward, summ%raw_forward_halfwidth], 1e-12_dp, 1e-15_dp)
+
+      ! multilevel prices: compare with Python within the combined halfwidths
+      cparams = prm
+      call classical_contour(64, 64.0_dp, u, cw)
+      tr = classical_transforms(classical_from_params(cparams), cmplx(0.5_dp, -u, dp), [7, 30], 20, 3.0_dp, 4)
+      allocate (means(6))
+      do q = 1, 6
+         v = classical_calls(u, cw, tr(expiry(q), :), strikes(q:q))
+         means(q) = v(1) - merge(0.0_dp, 1.0_dp - strikes(q), calls(q))
+      end do
+      call compare('rough_control_means', means, 1e-11_dp, 1e-13_dp)
+      control%params = cparams
+      control%days = days
+      control%expiry_indices = expiry
+      control%strikes_over_forward = strikes
+      control%is_call = calls
+      control%means = means
+      control%allowance = [(0.002_dp, i = 1, 6)]
+      allocate (control%validation_errors(6, 2))
+      control%validation_errors = 0.0_dp
+      control%steps_per_day = 16
+      cfg%grids = [32, 64]
+      cfg%pairs = [64, 32]
+      cfg%replicates = 4
+      cfg%raw_pairs = 32
+      cfg%chunk_pairs = 32
+      cfg%entropy = [20261118, 3101]
+      comparison = new_rough_kernel([0.6_dp, 9.0_dp, 110.0_dp], [0.6_dp, 0.5_dp, 0.4_dp], 0.3_dp)
+      mc_chain = new_option_chain([7.0_dp, 30.0_dp]/365.0_dp, [1.0_dp, 1.0_dp], [vec_t(strikes(1:3)), vec_t(strikes(4:6))], &
+                                  [cvec_t(['P ', 'C ', 'C ']), cvec_t(['P ', 'C ', 'C '])])
+      pricer%has_kernel = .true.
+      pricer%kernel = kern
+      pricer%comparison_kernel = comparison
+      pricer%mc_config = cfg
+      pricer%has_control = .true.
+      pricer%control = control
+      res = pricer%price_chain_result(mc_chain, rp)
+      call get_ref('rough_multilevel', ref, found)
+      if (found) then
+         worst = maxval(abs(res%summary%price - ref(1:6))/(res%summary%price_halfwidth + ref(7:12)))
+         if (worst <= 1.0_dp) then
+            n_pass = n_pass + 1
+            write (*, '(a,t52,a,f6.2)') 'PASS rough_multilevel', 'CI multiple ', worst
+         else
+            n_fail = n_fail + 1
+            write (*, '(a,t52,a,f6.2)') 'FAIL rough_multilevel', 'CI multiple ', worst
+         end if
+      end if
+
+      ! kernel tools
+      allocate (g(6))
+      call error_l2(0.2_dp, [0.7_dp, 9.0_dp, 140.0_dp], [0.5_dp, 0.45_dp, 0.6_dp], 1.0_dp, err, g)
+      call compare('rough_error_l2', [err, g], 1e-12_dp, 1e-14_dp)
+      deallocate (g); allocate (g(3))
+      call error_l2_optimal_weights(0.2_dp, 1.0_dp, [0.7_dp, 9.0_dp, 140.0_dp], err, e1v, g)
+      call compare('rough_error_opt', [err, g, e1v], 1e-10_dp, 1e-13_dp)
+      deallocate (g); allocate (g(1))
+      call error_l2_optimal_weights(0.2_dp, 1.0_dp, [2.0_dp], err, e1v, g)
+      call compare('rough_error_opt1', [err, g, e1v], 1e-12_dp, 1e-14_dp)
+      call european_rule(0.1_dp, 2, 1.0_dp, xe, we)
+      call compare('rough_european_0.1_2', [xe, we], 2e-3_dp, 1e-6_dp)
+      ! the H=0.3 three-node rule ends on a bound reached along L-BFGS-B's own iterates:
+      ! require an L2 error within 20% of Python's rule instead of matching nodes
+      call european_rule(0.3_dp, 3, 1.0_dp, xe, we)
+      call get_ref('rough_european_0.3_3', ref, found)
+      if (found) then
+         deallocate (g); allocate (g(3))
+         call error_l2_optimal_weights(0.3_dp, 1.0_dp, xe, e1, e1v, g)
+         call error_l2_optimal_weights(0.3_dp, 1.0_dp, ref(1:3), e2, e1v, g)
+         if (e1 <= 1.2_dp*e2) then
+            n_pass = n_pass + 1
+            write (*, '(a,t52,a,f6.3)') 'PASS rough_european_0.3_3', 'L2 error ratio ', e1/e2
+         else
+            n_fail = n_fail + 1
+            write (*, '(a,t52,a,f6.3)') 'FAIL rough_european_0.3_3', 'L2 error ratio ', e1/e2
+         end if
+      end if
+      tg = fractional_moment_targets(0.2_dp, 0.5_dp, 0.5_dp, 2.0_dp, 0.5_dp, [0.25_dp, 1.0_dp], 200)
+      call compare('rough_fractional_targets', c_order(tg), 1e-11_dp, 1e-14_dp)
+      call markov_moment_targets([0.7_dp, 9.0_dp, 140.0_dp], [0.5_dp, 0.45_dp, 0.6_dp], 0.5_dp, 0.5_dp, 2.0_dp, 0.5_dp, &
+                                 [0.25_dp, 1.0_dp], mt, ok)
+      call compare('rough_markov_targets', c_order(mt), 1e-11_dp, 1e-14_dp)
+      call kernel_mass_errors([0.7_dp, 9.0_dp, 140.0_dp], [0.5_dp, 0.45_dp, 0.6_dp], 0.2_dp, 1.0_dp, e1, e2)
+      call compare('rough_mass_errors', [e1, e2, max_time_step(1.5_dp, 0.8_dp), max_weight_sum(0.8_dp, 1.0_dp/365.0_dp)], &
+                   1e-12_dp, 1e-14_dp)
+
+      ! split-step simulation
+      block
+         type(rng_t) :: rz
+         call rz%seed(12)
+         do i = 1, 36
+            do j = 1, 8
+               z0(i, j) = rz%normal()
+            end do
+         end do
+         do i = 1, 36
+            do j = 1, 8
+               z1(i, j) = rz%normal()
+            end do
+         end do
+      end block
+      allocate (init(3, 8))
+      do j = 1, 8
+         init(:, j) = 0.4_dp/1.5_dp
+      end do
+      paths = simulate_split_step([0.5_dp, 8.0_dp, 120.0_dp], [0.6_dp, 0.5_dp, 0.4_dp], [(0.4_dp/1.5_dp, i = 1, 3)], &
+                                  0.35_dp, 2.0_dp, 2.5_dp, 0.0_dp, init, 0.2_dp/hypot(0.2_dp, 0.9_dp), hypot(0.2_dp, 0.9_dp), &
+                                  [(0.1_dp*i/36.0_dp, i = 0, 36)], z0, z1)
+      call compare('rough_split', [paths%log_spot, paths%qvar, paths%jump, c_order(paths%factors), &
+                   real(paths%n_fallback, dp), real(paths%n_floor, dp)], 1e-11_dp, 1e-13_dp)
+      call log_spot_full_combined([0.5_dp, 8.0_dp, 120.0_dp], [0.6_dp, 0.5_dp, 0.4_dp], [(0.4_dp/1.5_dp, i = 1, 3)], &
+                                  0.35_dp, 2.0_dp, 2.5_dp, 0.0_dp, init, 0.2_dp/hypot(0.2_dp, 0.9_dp), hypot(0.2_dp, 0.9_dp), &
+                                  [(0.1_dp*i/36.0_dp, i = 0, 36)], z0, z1, ls, vol, qv)
+      call compare('rough_combined', [ls, qv, c_order(vol)], 1e-11_dp, 1e-13_dp)
+      call compare('rough_drift3', c_order(drift_ode_solve3([0.5_dp, 8.0_dp, 120.0_dp], [(0.4_dp/1.5_dp, i = 1, 3)], &
+                   0.35_dp, 2.0_dp, 2.5_dp, init*1.1_dp, [0.6_dp, 0.5_dp, 0.4_dp], 0.01_dp)), 1e-12_dp, 1e-14_dp)
+      rchain = new_option_chain([0.05_dp, 0.1_dp], [100.0_dp, 100.0_dp], [vec_t([95.0_dp, 100.0_dp, 105.0_dp]), &
+                                vec_t([90.0_dp, 100.0_dp, 110.0_dp])], [cvec_t(['P ', 'C ', 'C ']), cvec_t(['P ', 'C ', 'C '])], &
+                                discfactors=[1.0_dp, 0.999_dp])
+      zz0 = rs_normals(21, 36, 400)
+      zz1 = rs_normals(22, 36, 400)
+      grids(1)%v = [(0.05_dp*i/18.0_dp, i = 0, 18)]
+      grids(2)%v = [(0.1_dp*i/36.0_dp, i = 0, 36)]
+      call rough_logsv_mc_chain_pricer_split_step(rchain, zz0, zz1, 0.4_dp, 0.35_dp, 2.0_dp, 2.5_dp, 0.2_dp, 0.9_dp, &
+                                                  [0.6_dp, 0.5_dp, 0.4_dp], [0.5_dp, 8.0_dp, 120.0_dp], grids, pr, se)
+      call compare('rough_split_chain', [flatten(pr), flatten(se)], 1e-10_dp, 1e-12_dp)
+      call rough_logsv_mc_chain_pricer_fixed_randoms(rchain, zz0, zz1, 0.4_dp, 0.35_dp, 2.0_dp, 2.5_dp, 0.2_dp, 0.9_dp, &
+                                                     [0.6_dp, 0.5_dp, 0.4_dp], [0.5_dp, 8.0_dp, 120.0_dp], grids, pr, se)
+      call compare('rough_fixed_chain', [flatten(pr), flatten(se)], 1e-10_dp, 1e-12_dp)
+   end subroutine rough_cases
+
+   function sort_abs(x) result(y)
+      real(dp), intent(in) :: x(:)
+      real(dp) :: y(size(x)), t
+      integer :: i, j
+      y = abs(x)
+      do i = 2, size(y)
+         t = y(i)
+         j = i - 1
+         do while (j >= 1)
+            if (y(j) <= t) exit
+            y(j + 1) = y(j)
+            j = j - 1
+         end do
+         y(j + 1) = t
+      end do
+   end function sort_abs
 
    function c_order_l(m) result(f)
       logical, intent(in) :: m(:, :)
