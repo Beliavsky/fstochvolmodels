@@ -42,6 +42,9 @@ module stochvolmodels
    use svm_rough_kernel
    use svm_split_simulation
    use svm_rough_logsv
+   use svm_rate_core
+   use svm_factor_hjm
+   use svm_rate_logsv
    use svm_pde_pricers
    use svm_logsv_sensitivities
    use svm_gmm

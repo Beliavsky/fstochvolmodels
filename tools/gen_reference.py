@@ -20,6 +20,7 @@ SECTION is one of
     solvers     LogSV affine expansion with the stiff BDF solver and the semi-analytic fixed point
     fitters     LSV projection, fixed point and parametric calibration, Dupire, market pipeline, sparse local vol
     rough       rough LogSV: classical PDE, history solver, multilevel, kernels, split-step simulation
+    rates       factor HJM rates: curves, bases, measure transforms, affine expansion, DE pricers, Monte Carlo
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -1246,6 +1247,235 @@ def section_rough():
     put("rough_fixed_chain", np.r_[flat(pr), flat(se)])
 
 
+def section_rates():
+    import vanilla_option_pricers as vop
+    from stochvolmodels.utils import rate_core as rc
+    from stochvolmodels.pricers.factor_hjm import rate_evaluate as rev
+    from stochvolmodels.pricers.factor_hjm import rate_logsv_ivols as riv
+    from stochvolmodels.pricers.factor_hjm.rate_factor_basis import Cheyette1D, NelsonSiegel, CheyettePEND
+    from stochvolmodels.pricers.factor_hjm.rate_logsv_params import (MultiFactRateLogSvParams, RateLogSvParams,
+                                                                     TermStructure)
+    from stochvolmodels.pricers.factor_hjm import rate_logsv_pricer as rlp
+    from stochvolmodels.pricers.factor_hjm.rate_affine_expansion import (UnderlyingType, compute_logsv_a_mgf_grid,
+                                                                         func_a_ode_quadratic_terms)
+    from stochvolmodels.pricers.factor_hjm.factor_hjm_pricer import calc_mc_vols
+    from stochvolmodels.models.logsv.affine_expansion import ExpansionOrder
+
+    # rate_core and rate_evaluate
+    ts = np.array([0.0, 1.0, 2.0, 5.0])
+    put("rates_bracket", [rc.bracket(ts, t) for t in (0.0, 0.5, 2.0, 4.0, 6.0)])
+    put("rates_pw_const", [rc.pw_const(ts, np.array([0.1, 0.2, 0.3]), t, False, 1) for t in (0.0, 0.5, 2.0, 4.0, 6.0)] +
+        [rc.pw_const(ts, np.array([0.1, 0.2, 0.3, 0.4]), t, True, 0) for t in (0.0, 1.5, 6.0)])
+    put("rates_swap_schedule", np.r_[rc.get_default_swap_term_structure(2.0, 5.0),
+                                     rc.get_default_swap_term_structure(0.25, 2.5)])
+    put("rates_df_fast", [rc.df_fast(t, c) for c in ("USD", "JPY", "USD_NS") for t in (0.0, 0.5, 3.0, 10.0)])
+    put("rates_ttms_grid", rc.generate_ttms_grid(np.array([0.5, 2.0])))
+    put("rates_curve", [rc.swap_rate("USD", 0.5, np.array([1.0, 2.0, 3.0, 4.0])), rc.libor_rate("JPY", 1.0, 0.25),
+                        rc.G(0.1, 0.5, 3.0)])
+    sched = np.array([1.0, 2.0, 3.0, 4.0, 6.0])
+    put("rates_hw", [rev.bond(0.5, 3.0, 0.01, 0.002, m, False) for m in range(5)] +
+        [rev.annuity(0.5, sched, 0.01, 0.002, m) for m in range(3)] + list(rev.swap_rate(0.5, sched, 0.01, 0.002)) +
+        [rev.libor_rate(0.5, 1.0, 1.25, 0.01, 0.002)])
+
+    # normal implied vols and the SABR-type expansion
+    cases = [(0.04, 1.0, 0.04, 0.006, "C"), (0.04, 1.0, 0.03, 0.0125, "C"), (0.04, 0.5, 0.05, 0.0021, "C"),
+             (0.04, 2.0, 0.05, 0.0155, "P"), (0.04, 2.0, 0.03, 0.0035, "P"), (0.04, 1.0, 0.07, 1e-12, "C"),
+             (0.04, 1.0, 0.02, 0.005, "C")]
+    # a price below intrinsic value has no implied vol (NaN, written as -1)
+    put("rates_normal_ivols", np.nan_to_num([vop.infer_normal_implied_vol(forward=f, ttm=t, strike=k, given_price=pr,
+                                                                          optiontype=o) for f, t, k, pr, o in cases], nan=-1.0))
+    put("rates_normal_price", [vop.compute_normal_price(forward=0.04, strike=k, ttm=1.5, vol=0.011, optiontype=o)
+                               for k, o in ((0.03, "C"), (0.05, "C"), (0.035, "P"))])
+    strikes = np.array([0.02, 0.03, 0.039, 0.04, 0.041, 0.05, 0.06])
+    sabr = []
+    for beta in (0.0, 0.5, 1.0):
+        sabr += list(riv.calc_logsv_ivols(strikes, 0.04, 1.5, 0.012 if beta == 0.0 else 0.05, -0.3, 0.6, beta, 0.01))
+        sabr += list(riv.calc_logsv_ivols(strikes, 0.04, 1.5, 0.011, 0.2, 0.4, beta, 0.01, is_alpha_atmvol=True))
+    put("rates_sabr_ivols", sabr)
+    put("rates_sabr_alpha", [riv.get_alpha(0.04, 1.5, 0.011, b, 0.2, 0.4, 0.01) for b in (0.0, 0.3, 0.7, 1.0)])
+    mids = riv.calc_logsv_ivols(strikes, 0.04, 1.0, 0.012, -0.25, 0.5, 0.0, 0.0)
+    pf = riv.cals_logsv_parab_fit(strikes, mids, 0.04, 0.0, 0.0)
+    put("rates_sabr_parab", [pf["alpha"], pf["total_vol"], pf["rho"]])
+    ff = riv.fit_logsv_ivols(strikes, mids, 0.04, 0.0, 0.0, 1.0)
+    put("rates_sabr_fit", [ff["alpha"], ff["total_vol"], ff["rho"]])
+    put("rates_sabr_deltas", riv.get_delta_at_strikes(strikes, 0.04, 1.0, 0.012, -0.25, 0.5, 0.0, 0.0,
+                                                      optiontypes=np.array(["P", "P", "P", "C", "C", "C", "C"])))
+    put("rates_sabr_strikes", riv.infer_strikes_from_deltas(np.array([-0.25, -0.1, 0.1, 0.25, 0.5]), 0.04, 0.25, 0.01, 0.0,
+                                                            0.5, 0.0, 0.0).values)
+
+    # bases
+    ns = NelsonSiegel(meanrev=0.55, key_terms=np.array([2.0, 5.0, 10.0]))
+    pe = CheyettePEND(mrv0=0.2, mrv_delta=0.3, key_terms=np.array([2.0, 5.0, 10.0]))
+    ch = Cheyette1D(meanrev=0.03)
+    mcov = np.array([[1.0, 0.3, -0.2], [0.3, 0.8, 0.1], [-0.2, 0.1, 0.5]]) * 1e-4
+    for name, bs in (("ns", ns), ("pend", pe)):
+        bx, by = bs.bond_coeffs(3.5)
+        put(f"rates_basis_{name}", np.r_[bx, by, bs.get_basis(1.3), bs.get_aux_basis(1.3), bs.get_generating_matrix().ravel(),
+                                         bs.get_aux_generating_matrix().ravel(), bs.get_matrix_B().ravel(),
+                                         bs.calc_Omega(mcov)])
+        rs = np.random.RandomState(3)
+        x = rs.standard_normal((4, 3)) * 0.01
+        y = np.abs(rs.standard_normal((4, bs.nb_aux_factors))) * 1e-4
+        sw = rc.get_default_swap_term_structure(1.0, 4.0)
+        v0, v1 = bs.swap_rate(1.0, sw, x, y, ccy="USD")
+        put(f"rates_basis_{name}_state", np.r_[bs.bond(0.5, 2.5, x, y, "USD"), bs.bond(0.5, 2.5, x, y, "USD", m=1).ravel(),
+                                               bs.annuity(1.0, sw, x, y, "USD"), v0, v1.ravel(),
+                                               bs.libor_rate(0.5, 1.0, 1.25, x, y, "USD")])
+    bx, by = ch.bond_coeffs(3.5)
+    put("rates_basis_cheyette", np.r_[bx, by, ch.bond(0.5, 2.5, np.array([[0.01], [-0.02]]), np.array([[0.001], [0.002]]),
+                                                       "USD")])
+
+    # multi-factor parameters of the documented example
+    def model_params(beta_scale=1.0, q=None):
+        times = np.array([0.0, 1.0, 2.0, 3.0, 5.0])
+        return MultiFactRateLogSvParams(sigma0=1.0, theta=1.0, kappa1=0.25, kappa2=0.5,
+                                        beta=TermStructure.create_multi_fact_from_vec(times, beta_scale * np.full(3, 0.2)),
+                                        volvol=TermStructure.create_from_scalar(times, 0.2), A=np.array([0.01, 0.01, 0.01]),
+                                        R=np.array([[1.0, 0.99, 0.97], [0.99, 1.0, 0.98], [0.97, 0.98, 1.0]]),
+                                        basis=NelsonSiegel(meanrev=0.55, key_terms=np.array([2.0, 5.0, 10.0])),
+                                        ccy="USD", vol_interpolation="BY_YIELD", q=q)
+    prm = model_params()
+    put("rates_mf_derived", np.r_[prm.C[0].ravel(), prm.M[0].ravel(), prm.Omega[0]])
+    tg = rc.generate_ttms_grid(np.array([2.0]))
+    a, k0, k1, k2, be, vv, sw = prm.transform_QA_params(expiry=2.0, tenor=5.0, t_grid=tg)
+    put("rates_mf_qa", np.r_[a.ravel(), k0, k1, k2, be.ravel(), vv, sw])
+    kap = []
+    for sc in (-4.0, -2.0, 1.0, 4.0):
+        pp = model_params(sc)
+        kap += [np.min(pp.transform_QA_params(expiry=2.0, tenor=t, t_grid=tg)[3]) for t in (2.0, 5.0, 10.0)]
+    put("rates_mf_kappa2", kap)
+    a, eta, k0, k1, k2, be, vv = prm.transform_QT_params(expiry=1.0, t_start=1.0, t_end=1.25,
+                                                         t_grid=rc.generate_ttms_grid(np.array([1.0])))
+    put("rates_mf_qt", np.r_[a.ravel(), eta.ravel(), k0, k1, k2])
+    put("rates_mf_checks", [float(prm.check_QA_kappa2(expiry=2.0, tenor=5.0)), float(prm.check_QT_kappa2(t_start=1.0))])
+
+    # single-factor parameters
+    sts = np.array([0.0, 1.0, 3.0])
+    sp = RateLogSvParams(sigma0=1.0, theta=1.0, kappa1=0.3, kappa2=0.4,
+                         alpha=TermStructure(sts, np.array([0.009, 0.011])), b=TermStructure(sts, np.zeros(2)),
+                         beta=TermStructure(sts, np.array([0.2, -0.1])), volvol=TermStructure(sts, np.array([0.3, 0.25])),
+                         ccy="USD", basis=Cheyette1D(meanrev=0.03), term=3.0)
+    tg1 = rc.generate_ttms_grid(np.array([1.5]))
+    a, k0, k1, k2, be, vv, sw = sp.transform_QA_params(expiry=1.5, tenor=3.0, t_grid=tg1)
+    put("rates_sf_qa", np.r_[a, k0, k1, k2, be, vv])
+    a, dl, k0, k1, k2, be, vv = sp.transform_QT_params(expiry=1.5, t_start=1.5, t_end=1.75, t_grid=tg1)
+    put("rates_sf_qt", np.r_[a, dl, k0, k1, k2])
+
+    # affine expansion
+    times = np.linspace(0.0, 0.25, 5)
+    mi = dict(ttm=0.25, phi_grid=np.array([0.0 + 0.0j, -0.5 + 0.7j, -0.5 + 6.0j]), sigma0=0.2, q=0.25, times=times,
+              a0=np.c_[0.01 + 0.004 * times, 0.02 - 0.01 * times ** 2], a1=0.015 + 0.01 * times, kappa0=0.1 * times,
+              kappa1=np.full(times.size, 3.0) + times, kappa2=np.full(times.size, 8.0),
+              beta=np.c_[-0.2 + times, 0.1 + 0.0 * times], volvol=np.full(times.size, 0.3) - 0.2 * times,
+              b=np.full(times.size, 0.001))
+    for und in (UnderlyingType.SWAP, UnderlyingType.FUTURES):
+        for order in (ExpansionOrder.FIRST, ExpansionOrder.SECOND):
+            for stiff in (False, True):
+                at, lm = compute_logsv_a_mgf_grid(underlying_type=und, expansion_order=order, is_stiff_solver=stiff, **mi)
+                put(f"rates_mgf_{und.name}_{order.name}_{int(stiff)}", np.r_[at.real.ravel(), at.imag.ravel(), lm.real, lm.imag])
+    mm, ll, hh = func_a_ode_quadratic_terms(q=0.2, a0=np.array([0.01, 0.02]), a1=0.015, kappa0=0.1, kappa1=3.0, kappa2=8.0,
+                                            beta=np.array([-0.2, 0.1]), volvol=0.3, b=0.001, phi=-0.5 + 0.7j,
+                                            underlying_type=UnderlyingType.FUTURES, expansion_order=ExpansionOrder.SECOND)
+    put("rates_quadratic", np.r_[mm.real.ravel(), ll.real.ravel(), ll.imag.ravel(), hh.real, hh.imag])
+
+    # futures convexity and futures rates
+    conv = []
+    for st, order in ((rlp.FutSettleType.EURODOLLAR, ExpansionOrder.ZERO), (rlp.FutSettleType.EURODOLLAR, ExpansionOrder.FIRST),
+                      (rlp.FutSettleType.SOFR, ExpansionOrder.ZERO)):
+        b1, b2, h1, h2, h0 = rlp.futures_conv_adj(t_start=1.5, basis_type="NELSON-SIEGEL", params=prm, t0=0.25, Delta=0.25,
+                                                  settlement_type=st, expansion_order=order)
+        conv += list(b1) + list(b2) + [h1, h2, h0]
+    put("rates_conv_adj", conv)
+    fr = rlp.calc_futures_rate(ccy="USD", basis_type="NELSON-SIEGEL", params=prm, x0=np.array([0.001, -0.002, 0.0005]),
+                               y0=np.full(8, 1e-5), sigma0=np.array([[1.1]]), t0=0.0, t_start=1.0, t_end=1.25, Delta=0.25,
+                               settlement_type=rlp.FutSettleType.EURODOLLAR, expansion_order=ExpansionOrder.FIRST)
+    put("rates_futures_rate", [fr[0][0], fr[1][0], fr[2][0], fr[3]])
+    b1, b2, h1, h2, h0 = rlp.futures_conv_adj(t_start=1.0, basis_type="NELSON-SIEGEL", params=prm, t0=0.0, Delta=0.25,
+                                              settlement_type=rlp.FutSettleType.EURODOLLAR,
+                                              expansion_order=ExpansionOrder.ZERO, dense_output=True,
+                                              t_grid=rc.generate_ttms_grid(np.array([1.0])))
+    put("rates_conv_dense", np.r_[b1.ravel(), b2.ravel(), h1, h0])
+
+    # double-exponential swaption and futures-option smiles
+    def forwards(pp, expiry=2.0):
+        x0 = np.zeros((1, 3)); y0 = np.zeros((1, 8))
+        return np.array([np.ravel(pp.basis.swap_rate(t=expiry, ts_sw=rc.get_default_swap_term_structure(expiry, ten),
+                                                      x=x0, y=y0, ccy=pp.ccy)[0])[0] for ten in (2.0, 5.0, 10.0)])
+    for sc in (1.0, -2.0):
+        pp = model_params(sc)
+        fw = forwards(pp)
+        ks = [f + np.linspace(-0.015, 0.015, 7) for f in fw]
+        pr, vols = rlp.logsv_chain_de_pricer(params=pp, t_grid=rc.generate_ttms_grid(np.array([2.0])), ttms=np.array([2.0]),
+                                             forwards=[np.array([f]) for f in fw], strikes_ttms=[[k] for k in ks],
+                                             optiontypes_ttms=[np.repeat("C", 7)], expansion_order=ExpansionOrder.FIRST)
+        put(f"rates_de_swaption_{sc}", np.r_[np.concatenate([np.asarray(p[0]) for p in pr]),
+                                             np.concatenate([np.asarray(v[0]) for v in vols])])
+    pp = model_params(1.0)
+    fw = forwards(pp)
+    ks = [f + np.linspace(-0.01, 0.01, 3) for f in fw]
+    pr, vols = rlp.logsv_chain_de_pricer(params=pp, t_grid=rc.generate_ttms_grid(np.array([2.0])), ttms=np.array([2.0]),
+                                         forwards=[np.array([f]) for f in fw], strikes_ttms=[[k] for k in ks],
+                                         optiontypes_ttms=[np.repeat("C", 3)], expansion_order=ExpansionOrder.SECOND,
+                                         is_stiff_solver=True)
+    put("rates_de_swaption_second_bdf", np.r_[np.concatenate([np.asarray(p[0]) for p in pr]),
+                                              np.concatenate([np.asarray(v[0]) for v in vols])])
+    pq = model_params(1.0, q=1.0)
+    fut = 0.045
+    fks = fut + np.array([-0.01, 0.0, 0.01])
+    for stiff in (False, True):
+        pr, vols = rlp.logsv_chain_de_pricer(params=pq, t_grid=rc.generate_ttms_grid(np.array([1.0])), ttms=np.array([1.0]),
+                                             forwards=[np.array([fut])], strikes_ttms=[[fks]], optiontypes_ttms=[np.repeat("C", 3)],
+                                             underlying_type=UnderlyingType.FUTURES, expansion_order=ExpansionOrder.FIRST,
+                                             is_stiff_solver=stiff)
+        put(f"rates_de_futures_{int(stiff)}", np.r_[np.asarray(pr[0][0]), np.asarray(vols[0][0])])
+
+    # Monte Carlo
+    fw = forwards(prm)
+    mp, mv, mu, md = calc_mc_vols(basis_type="NELSON-SIEGEL", params=prm, ttm=1.0, tenors=np.array([2.0, 5.0]),
+                                  forwards=[np.array([fw[0]]), np.array([fw[1]])],
+                                  strikes_ttms=[[fw[0] + np.array([-0.005, 0.0, 0.005])], [fw[1] + np.array([-0.005, 0.0, 0.005])]],
+                                  optiontypes=np.array(["P", "C", "C"]), is_annuity_measure=False, nb_path=300)
+    put("rates_mc_vols", np.r_[np.concatenate(mp), np.concatenate(mv), np.concatenate(mu), np.concatenate(md)])
+    nbp = 50
+    x0 = np.zeros((nbp, 3)); y0 = np.zeros((nbp, 8)); i0 = np.zeros(nbp); s0 = np.ones((nbp, 1))
+    for meas, extra in ((rlp.Measure.ANNUITY, dict(ts_sw=rc.get_default_swap_term_structure(0.5, 2.0), T_fwd=None)),
+                        (rlp.Measure.FORWARD, dict(ts_sw=None, T_fwd=1.5))):
+        xs, ys, is_, ss = rlp.simulate_logsv_MF(ttms=np.array([0.5]), x0=x0.copy(), y0=y0.copy(), I0=i0.copy(),
+                                                sigma0=s0.copy(), theta=prm.theta, kappa1=prm.kappa1, kappa2=prm.kappa2,
+                                                ts=prm.ts, A=prm.A, R=prm.R, C=prm.C, Omega=prm.Omega, betaxs=prm.beta.xs,
+                                                volvolxs=prm.volvol.xs, basis=prm.basis, ccy="USD", measure_type=meas,
+                                                nb_path=nbp, seed=7, **extra)
+        put(f"rates_mc_mf_{meas.name}", np.r_[xs[0].ravel(), ys[0].ravel(), is_[0], ss[0].ravel()])
+    times = np.array([0.0, 1.0, 2.0, 3.0, 5.0])
+    pd_ = MultiFactRateLogSvParams(sigma0=1.0, theta=1.0, kappa1=0.0, kappa2=0.0,
+                                   beta=TermStructure.create_multi_fact_from_vec(times, np.zeros(3)),
+                                   volvol=TermStructure.create_from_scalar(times, 0.0), A=np.array([0.01, 0.009, 0.008]),
+                                   R=np.array([[1.0, 0.9, 0.8], [0.9, 1.0, 0.9], [0.8, 0.9, 1.0]]),
+                                   basis=NelsonSiegel(meanrev=0.55, key_terms=np.array([2.0, 5.0, 10.0])), ccy="USD",
+                                   vol_interpolation="BY_YIELD")
+    xs, ys, is_, ss = rlp.simulate_logsv_MF(ttms=np.array([0.3]), x0=np.zeros((20, 3)), y0=np.zeros((20, 8)), I0=np.zeros(20),
+                                            sigma0=np.ones((20, 1)), theta=1.0, kappa1=0.0, kappa2=0.0, ts=pd_.ts, A=pd_.A,
+                                            R=pd_.R, C=pd_.C, Omega=pd_.Omega, betaxs=pd_.beta.xs, volvolxs=pd_.volvol.xs,
+                                            basis=pd_.basis, ts_sw=None, T_fwd=None, ccy="USD", nb_path=20, seed=3,
+                                            bxs=np.array([0.2, 0.1, 0.05]), params0=pd_)
+    put("rates_mc_mf_dln", np.r_[xs[0].ravel(), ys[0].ravel(), is_[0]])
+    fmc = rlp.simulate_logsv_futures_MF(ttm=0.5, sigma0=np.array([1.0]), theta=1.0, kappa1=0.25, kappa2=0.5, ts=prm.ts,
+                                        A=np.zeros((4, 3, 3)), R=prm.R, B=prm.R, C=prm.C, Omega=prm.Omega, h1=0.0,
+                                        betaxs=prm.beta.xs, volvolxs=prm.volvol.xs, basis=prm.basis, t_start=0.5,
+                                        t_end=0.75, ccy="USD", nb_path=40, seed=5)
+    put("rates_mc_futures", fmc)
+    sx = dict(ttms=np.array([0.5]), x0=np.zeros((30, 1)), y0=np.zeros((30, 1)), I0=np.zeros(30), theta=1.0,
+              kappa1=0.3, ts=sts, betaxs=np.array([0.2, -0.1]), volvolxs=np.array([0.3, 0.25]), basis=Cheyette1D(meanrev=0.03),
+              ts_sw=rc.get_default_swap_term_structure(0.5, 2.0), ccy="USD", nb_path=30, seed=11)
+    xs, ys, is_, qs, ss = rlp.simulate_logsv_x_vol(sigma0=np.ones((30, 1)), kappa2=0.4, axs=np.array([0.009, 0.011]),
+                                                   bxs=np.array([0.0, 0.1]), **sx)
+    put("rates_mc_cheyette", np.r_[xs[0].ravel(), ys[0].ravel(), is_[0], ss[0].ravel()])
+    sx.update(x0=np.zeros(30), y0=np.zeros(30), betaxs=np.array([0.2, -0.1, 0.0]), volvolxs=np.array([0.3, 0.25, 0.25]))
+    xs, ys, is_, qs, ss = rlp.simulate_logsv_x_vol(sigma0=np.full(30, 0.04), kappa2=0.0, axs=np.array([0.05, 0.06, 0.06]),
+                                                   bxs=np.array([0.0, 0.1, 0.1]), is_heston=True, is_annuity_measure=True, **sx)
+    put("rates_mc_heston", np.r_[xs[0], ys[0], is_[0]])
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
@@ -1257,5 +1487,6 @@ if __name__ == "__main__":
          "products": section_products,
          "solvers": section_solvers,
          "fitters": section_fitters,
-         "rough": section_rough}[section]()
+         "rough": section_rough,
+         "rates": section_rates}[section]()
     print(f"wrote section {section} to {path}")

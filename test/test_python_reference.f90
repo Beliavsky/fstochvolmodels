@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters,rough}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters,rough,rates}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,14 +40,15 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(15) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(16) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
                                               'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt', &
                                               'test/reference/python_regime.txt', 'test/reference/python_discrete.txt', &
                                               'test/reference/python_products.txt', 'test/reference/python_solvers.txt', &
-                                              'test/reference/python_fitters.txt', 'test/reference/python_rough.txt']
+                                              'test/reference/python_fitters.txt', 'test/reference/python_rough.txt', &
+                                              'test/reference/python_rates.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -72,6 +73,7 @@ program test_python_reference
    call solver_cases()
    call fitter_cases()
    call rough_cases()
+   call rates_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -1737,6 +1739,317 @@ contains
                                                      [0.6_dp, 0.5_dp, 0.4_dp], [0.5_dp, 8.0_dp, 120.0_dp], grids, pr, se)
       call compare('rough_fixed_chain', [flatten(pr), flatten(se)], 1e-10_dp, 1e-12_dp)
    end subroutine rough_cases
+
+   !> C-order flattening of a rank-3 array
+   function c_order3(a) result(v)
+      real(dp), intent(in) :: a(:, :, :)
+      real(dp) :: v(size(a))
+      integer :: i, j, k, n
+      n = 0
+      do i = 1, size(a, 1)
+         do j = 1, size(a, 2)
+            do k = 1, size(a, 3)
+               n = n + 1
+               v(n) = a(i, j, k)
+            end do
+         end do
+      end do
+   end function c_order3
+
+   !> the documented three-factor Nelson-Siegel example (RDR Table 2 base scenario)
+   type(mf_rate_logsv_params_t) function rates_model(beta_scale, q) result(p)
+      real(dp), intent(in) :: beta_scale
+      real(dp), intent(in), optional :: q
+      real(dp), parameter :: times(5) = [0.0_dp, 1.0_dp, 2.0_dp, 3.0_dp, 5.0_dp]
+      real(dp), parameter :: corr(3, 3) = reshape([1.0_dp, 0.99_dp, 0.97_dp, 0.99_dp, 1.0_dp, 0.98_dp, 0.97_dp, 0.98_dp, &
+                                                   1.0_dp], [3, 3])
+      p = new_mf_rate_logsv_params(1.0_dp, 1.0_dp, 0.25_dp, 0.5_dp, &
+                                   term_structure_from_vec(times, beta_scale*[0.2_dp, 0.2_dp, 0.2_dp]), &
+                                   term_structure_from_scalar(times, 0.2_dp), reshape([0.01_dp, 0.01_dp, 0.01_dp], [1, 3]), &
+                                   corr, nelson_siegel(0.55_dp, [2.0_dp, 5.0_dp, 10.0_dp]), 'USD', 'BY_YIELD', q)
+   end function rates_model
+
+   !> forward swap rates of the initial curve at the expiry for the 2y, 5y and 10y tenors
+   function rates_forwards(p, expiry) result(f)
+      type(mf_rate_logsv_params_t), intent(in) :: p
+      real(dp), intent(in) :: expiry
+      real(dp) :: f(3), v0(1), z1(1, 3), z2(1, 8)
+      real(dp), parameter :: tenors(3) = [2.0_dp, 5.0_dp, 10.0_dp]
+      integer :: i
+      z1 = 0.0_dp
+      z2 = 0.0_dp
+      do i = 1, 3
+         call p%basis%swap_rate(expiry, default_swap_term_structure(expiry, tenors(i)), z1, z2, 'USD', v0)
+         f(i) = v0(1)
+      end do
+   end function rates_forwards
+
+   !> factor HJM rates: curves, normal and SABR vols, bases, measure transforms, affine
+   !> expansion, convexity, DE pricers and Monte Carlo
+   subroutine rates_cases()
+      real(dp), parameter :: ts(4) = [0.0_dp, 1.0_dp, 2.0_dp, 5.0_dp], pts(5) = [0.0_dp, 0.5_dp, 2.0_dp, 4.0_dp, 6.0_dp]
+      real(dp), parameter :: sched(5) = [1.0_dp, 2.0_dp, 3.0_dp, 4.0_dp, 6.0_dp]
+      real(dp), parameter :: strikes(7) = [0.02_dp, 0.03_dp, 0.039_dp, 0.04_dp, 0.041_dp, 0.05_dp, 0.06_dp]
+      real(dp), parameter :: dfts(4) = [0.0_dp, 0.5_dp, 3.0_dp, 10.0_dp]
+      character(len=6), parameter :: ccys(3) = ['USD   ', 'JPY   ', 'USD_NS']
+      real(dp), parameter :: nf(7) = [0.04_dp, 0.04_dp, 0.04_dp, 0.04_dp, 0.04_dp, 0.04_dp, 0.04_dp]
+      real(dp), parameter :: nt(7) = [1.0_dp, 1.0_dp, 0.5_dp, 2.0_dp, 2.0_dp, 1.0_dp, 1.0_dp]
+      real(dp), parameter :: nk(7) = [0.04_dp, 0.03_dp, 0.05_dp, 0.05_dp, 0.03_dp, 0.07_dp, 0.02_dp]
+      real(dp), parameter :: np_(7) = [0.006_dp, 0.0125_dp, 0.0021_dp, 0.0155_dp, 0.0035_dp, 1e-12_dp, 0.005_dp]
+      character(len=1), parameter :: no(7) = ['C', 'C', 'C', 'P', 'P', 'C', 'C']
+      real(dp), parameter :: sts(3) = [0.0_dp, 1.0_dp, 3.0_dp], tens(3) = [2.0_dp, 5.0_dp, 10.0_dp]
+      type(mf_rate_logsv_params_t) :: prm, pp, pq, pd
+      type(rate_logsv_params_t) :: sp
+      type(hjm_basis_t) :: bs
+      type(sabr_params_t) :: sb
+      type(vec_t), allocatable :: pr(:), vols(:), ks(:), mp(:), mv(:), mu(:), md(:)
+      real(dp), allocatable :: v(:), a(:, :), k0(:), k1(:), k2(:), be(:, :), vv(:), sw(:), eta(:, :), tg(:), mids(:)
+      real(dp), allocatable :: x(:, :), y(:, :), bpx(:), bpy(:), v1(:, :), b1(:), b2(:), d1(:, :), d2(:, :), h1v(:), h2v(:)
+      real(dp), allocatable :: h0v(:), a1(:), dl(:), t0v(:), t1v(:), t2v(:), bv(:), vvv(:), prices(:), ivols(:)
+      real(dp), allocatable :: xs(:, :, :), ys(:, :, :), is(:, :), ss(:, :), x1(:, :), y1(:, :), i1(:, :), s1(:, :)
+      complex(dp), allocatable :: at(:, :), lm(:), mm(:, :, :), ll(:, :), hh(:)
+      real(dp) :: times(5), mcov(3, 3), fw(3), h1, h2, h0, fut, ct, pt, p0, sv
+      type(rng_t) :: rs
+      integer :: i, j, k, m, und, ord, stf
+      character(len=40) :: key
+      character(len=8), parameter :: und_names(2) = ['SWAP    ', 'FUTURES ']
+      character(len=8), parameter :: ord_names(2) = ['FIRST   ', 'SECOND  ']
+
+      ! rate_core and rate_evaluate
+      call compare('rates_bracket', [(real(rate_bracket(ts, pts(i)) - 1, dp), i = 1, 5)], 1e-15_dp, 1e-15_dp)
+      call compare('rates_pw_const', [(pw_const(ts, [0.1_dp, 0.2_dp, 0.3_dp], pts(i), .false., 1), i = 1, 5), &
+                   pw_const(ts, [0.1_dp, 0.2_dp, 0.3_dp, 0.4_dp], 0.0_dp, .true., 0), &
+                   pw_const(ts, [0.1_dp, 0.2_dp, 0.3_dp, 0.4_dp], 1.5_dp, .true., 0), &
+                   pw_const(ts, [0.1_dp, 0.2_dp, 0.3_dp, 0.4_dp], 6.0_dp, .true., 0)], 1e-15_dp, 1e-15_dp)
+      call compare('rates_swap_schedule', [default_swap_term_structure(2.0_dp, 5.0_dp), &
+                   default_swap_term_structure(0.25_dp, 2.5_dp)], 1e-15_dp, 1e-15_dp)
+      call compare('rates_df_fast', [((df_fast(dfts(i), trim(ccys(j))), i = 1, 4), j = 1, 3)], 1e-14_dp, 1e-15_dp)
+      call compare('rates_ttms_grid', generate_ttms_grid([0.5_dp, 2.0_dp]), 1e-15_dp, 1e-15_dp)
+      call compare('rates_curve', [curve_swap_rate('USD', 0.5_dp, [1.0_dp, 2.0_dp, 3.0_dp, 4.0_dp]), &
+                   curve_libor_rate('JPY', 1.0_dp, 0.25_dp), rate_g(0.1_dp, 0.5_dp, 3.0_dp)], 1e-13_dp, 1e-15_dp)
+      call compare('rates_hw', [(hw_bond(0.5_dp, 3.0_dp, 0.01_dp, 0.002_dp, m), m = 0, 4), &
+                   (hw_annuity(0.5_dp, sched, 0.01_dp, 0.002_dp, m), m = 0, 2), &
+                   hw_swap_rate(0.5_dp, sched, 0.01_dp, 0.002_dp), hw_libor_rate(0.5_dp, 1.0_dp, 1.25_dp, 0.01_dp, 0.002_dp)], &
+                   1e-12_dp, 1e-15_dp)
+
+      ! normal implied vols and the SABR-type expansion
+      ! a price below intrinsic value has no implied vol (NaN, compared as -1)
+      v = [(normal_implied_vol(nf(i), nt(i), nk(i), np_(i), optiontype=no(i)), i = 1, 7)]
+      where (v /= v) v = -1.0_dp
+      call compare('rates_normal_ivols', v, 1e-12_dp, 1e-15_dp)
+      call compare('rates_normal_price', [normal_price(0.04_dp, 0.03_dp, 1.5_dp, 0.011_dp, 'C'), &
+                   normal_price(0.04_dp, 0.05_dp, 1.5_dp, 0.011_dp, 'C'), normal_price(0.04_dp, 0.035_dp, 1.5_dp, 0.011_dp, 'P')], &
+                   1e-13_dp, 1e-16_dp)
+      v = [real(dp) ::]
+      do i = 0, 2
+         sv = 0.5_dp*i
+         v = [v, calc_logsv_ivols(strikes, 0.04_dp, 1.5_dp, merge(0.012_dp, 0.05_dp, i == 0), -0.3_dp, 0.6_dp, sv, 0.01_dp), &
+              calc_logsv_ivols(strikes, 0.04_dp, 1.5_dp, 0.011_dp, 0.2_dp, 0.4_dp, sv, 0.01_dp, .true.)]
+      end do
+      call compare('rates_sabr_ivols', v, 1e-12_dp, 1e-15_dp)
+      call compare('rates_sabr_alpha', [sabr_get_alpha(0.04_dp, 1.5_dp, 0.011_dp, 0.0_dp, 0.2_dp, 0.4_dp, 0.01_dp), &
+                   sabr_get_alpha(0.04_dp, 1.5_dp, 0.011_dp, 0.3_dp, 0.2_dp, 0.4_dp, 0.01_dp), &
+                   sabr_get_alpha(0.04_dp, 1.5_dp, 0.011_dp, 0.7_dp, 0.2_dp, 0.4_dp, 0.01_dp), &
+                   sabr_get_alpha(0.04_dp, 1.5_dp, 0.011_dp, 1.0_dp, 0.2_dp, 0.4_dp, 0.01_dp)], 1e-12_dp, 1e-15_dp)
+      mids = calc_logsv_ivols(strikes, 0.04_dp, 1.0_dp, 0.012_dp, -0.25_dp, 0.5_dp, 0.0_dp, 0.0_dp)
+      sb = logsv_parab_fit(strikes, mids, 0.04_dp, 0.0_dp, 0.0_dp)
+      call compare('rates_sabr_parab', [sb%alpha, sb%total_vol, sb%rho], 1e-11_dp, 1e-14_dp)
+      sb = fit_logsv_ivols(strikes, mids, 0.04_dp, 0.0_dp, 0.0_dp, 1.0_dp)
+      call compare('rates_sabr_fit', [sb%alpha, sb%total_vol, sb%rho], 2e-5_dp, 1e-9_dp)
+      call compare('rates_sabr_deltas', get_delta_at_strikes(strikes, 0.04_dp, 1.0_dp, 0.012_dp, -0.25_dp, 0.5_dp, 0.0_dp, &
+                   0.0_dp, ['P', 'P', 'P', 'C', 'C', 'C', 'C']), 1e-12_dp, 1e-15_dp)
+      call compare('rates_sabr_strikes', infer_strikes_from_deltas([-0.25_dp, -0.1_dp, 0.1_dp, 0.25_dp, 0.5_dp], 0.04_dp, &
+                   0.25_dp, 0.01_dp, 0.0_dp, 0.5_dp, 0.0_dp, 0.0_dp), 1e-9_dp, 1e-12_dp)
+
+      ! bases
+      mcov = reshape([1.0_dp, 0.3_dp, -0.2_dp, 0.3_dp, 0.8_dp, 0.1_dp, -0.2_dp, 0.1_dp, 0.5_dp], [3, 3])*1e-4_dp
+      do k = 1, 2
+         if (k == 1) then
+            bs = nelson_siegel(0.55_dp, [2.0_dp, 5.0_dp, 10.0_dp])
+            key = 'rates_basis_ns'
+         else
+            bs = cheyette_pend(0.2_dp, 0.3_dp, [2.0_dp, 5.0_dp, 10.0_dp])
+            key = 'rates_basis_pend'
+         end if
+         call bs%bond_coeffs(3.5_dp, bpx, bpy)
+         call compare(trim(key), [bpx, bpy, bs%get_basis(1.3_dp), bs%get_aux_basis(1.3_dp), c_order(bs%generating_matrix()), &
+                      c_order(bs%aux_generating_matrix()), c_order(bs%matrix_b()), bs%calc_omega(mcov)], 1e-13_dp, 1e-15_dp)
+         call rs%seed(3)
+         allocate (x(4, 3), y(4, bs%nb_aux_factors()))
+         do i = 1, 4
+            do j = 1, 3
+               x(i, j) = rs%normal()*0.01_dp
+            end do
+         end do
+         do i = 1, 4
+            do j = 1, size(y, 2)
+               y(i, j) = abs(rs%normal())*1e-4_dp
+            end do
+         end do
+         sw = default_swap_term_structure(1.0_dp, 4.0_dp)
+         allocate (bv(4), v1(4, 3))
+         call bs%swap_rate(1.0_dp, sw, x, y, 'USD', bv, v1)
+         call compare(trim(key)//'_state', [bs%bond(0.5_dp, 2.5_dp, x, y, 'USD'), c_order(bs%bond_grad(0.5_dp, 2.5_dp, x, y, 'USD')), &
+                      bs%annuity(1.0_dp, sw, x, y, 'USD'), bv, c_order(v1), bs%libor_rate(0.5_dp, 1.0_dp, 1.25_dp, x, y, 'USD')], &
+                      1e-13_dp, 1e-15_dp)
+         deallocate (x, y, bv, v1)
+      end do
+      bs = cheyette1d(0.03_dp)
+      call bs%bond_coeffs(3.5_dp, bpx, bpy)
+      call compare('rates_basis_cheyette', [bpx, bpy, bs%bond(0.5_dp, 2.5_dp, reshape([0.01_dp, -0.02_dp], [2, 1]), &
+                   reshape([0.001_dp, 0.002_dp], [2, 1]), 'USD')], 1e-13_dp, 1e-15_dp)
+
+      ! multi-factor parameters
+      prm = rates_model(1.0_dp)
+      call compare('rates_mf_derived', [c_order(prm%c(1, :, :)), c_order(prm%m(1, :, :)), prm%omega(1, :)], 1e-12_dp, 1e-18_dp)
+      tg = generate_ttms_grid([2.0_dp])
+      call prm%transform_qa_params(2.0_dp, 5.0_dp, tg, a, k0, k1, k2, be, vv, sw)
+      call compare('rates_mf_qa', [c_order(a), k0, k1, k2, c_order(be), vv, sw], 1e-9_dp, 1e-13_dp)
+      v = [real(dp) ::]
+      do i = 1, 4
+         select case (i)
+         case (1); pp = rates_model(-4.0_dp)
+         case (2); pp = rates_model(-2.0_dp)
+         case (3); pp = rates_model(1.0_dp)
+         case (4); pp = rates_model(4.0_dp)
+         end select
+         do j = 1, 3
+            call pp%transform_qa_params(2.0_dp, tens(j), tg, a, k0, k1, k2, be, vv, sw)
+            v = [v, minval(k2)]
+         end do
+      end do
+      call compare('rates_mf_kappa2', v, 1e-9_dp, 1e-13_dp)
+      call prm%transform_qt_params(1.0_dp, 1.0_dp, 1.25_dp, generate_ttms_grid([1.0_dp]), a, eta, k0, k1, k2, be, vv)
+      call compare('rates_mf_qt', [c_order(a), c_order(eta), k0, k1, k2], 1e-12_dp, 1e-16_dp)
+      call compare('rates_mf_checks', [merge(1.0_dp, 0.0_dp, prm%check_qa_kappa2(2.0_dp, 5.0_dp)), &
+                   merge(1.0_dp, 0.0_dp, prm%check_qt_kappa2(1.0_dp))], 1e-15_dp, 1e-15_dp)
+
+      ! single-factor parameters
+      sp%sigma0 = 1.0_dp; sp%theta = 1.0_dp; sp%kappa1 = 0.3_dp; sp%kappa2 = 0.4_dp
+      sp%alpha%ts = sts; sp%alpha%xs = reshape([0.009_dp, 0.011_dp], [2, 1])
+      sp%b%ts = sts; sp%b%xs = reshape([0.0_dp, 0.0_dp], [2, 1])
+      sp%beta%ts = sts; sp%beta%xs = reshape([0.2_dp, -0.1_dp], [2, 1])
+      sp%volvol%ts = sts; sp%volvol%xs = reshape([0.3_dp, 0.25_dp], [2, 1])
+      sp%basis = cheyette1d(0.03_dp)
+      sp%term = 3.0_dp
+      tg = generate_ttms_grid([1.5_dp])
+      call sp%transform_qa_params(1.5_dp, 3.0_dp, tg, t0v, k0, k1, k2, bv, vvv, sw)
+      call compare('rates_sf_qa', [t0v, k0, k1, k2, bv, vvv], 1e-9_dp, 1e-13_dp)
+      call sp%transform_qt_params(1.5_dp, 1.5_dp, 1.75_dp, tg, t0v, dl, k0, k1, k2, bv, vvv)
+      call compare('rates_sf_qt', [t0v, dl, k0, k1, k2], 1e-12_dp, 1e-16_dp)
+
+      ! affine expansion
+      times = [(0.25_dp*i/4.0_dp, i = 0, 4)]
+      do und = 1, 2
+         do ord = 1, 2
+            do stf = 0, 1
+               call compute_rate_mgf_grid(0.25_dp, [(0.0_dp, 0.0_dp), (-0.5_dp, 0.7_dp), (-0.5_dp, 6.0_dp)], 0.2_dp, 0.25_dp, &
+                                          times, reshape([0.01_dp + 0.004_dp*times, 0.02_dp - 0.01_dp*times**2], [5, 2]), &
+                                          0.015_dp + 0.01_dp*times, 0.1_dp*times, 3.0_dp + times, [(8.0_dp, i = 1, 5)], &
+                                          reshape([-0.2_dp + times, 0.1_dp + 0.0_dp*times], [5, 2]), 0.3_dp - 0.2_dp*times, &
+                                          [(0.001_dp, i = 1, 5)], ord, und, stf == 1, at, lm)
+               write (key, '(a,a,a,a,a,i1)') 'rates_mgf_', trim(und_names(und)), '_', trim(ord_names(ord)), '_', stf
+               call compare(trim(key), [c_order(real(at, dp)), c_order(aimag(at)), real(lm, dp), aimag(lm)], 1e-9_dp, 1e-13_dp)
+            end do
+         end do
+      end do
+      call rate_quadratic_terms(0.2_dp, [0.01_dp, 0.02_dp], 0.015_dp, 0.1_dp, 3.0_dp, 8.0_dp, [-0.2_dp, 0.1_dp], 0.3_dp, &
+                                0.001_dp, (-0.5_dp, 0.7_dp), UNDERLYING_FUTURES, RATE_ORDER_SECOND, mm, ll, hh)
+      call compare('rates_quadratic', [c_order3(real(mm, dp)), c_order(real(ll, dp)), c_order(aimag(ll)), real(hh, dp), &
+                   aimag(hh)], 1e-14_dp, 1e-17_dp)
+
+      ! futures convexity and futures rates
+      v = [real(dp) ::]
+      do i = 1, 3
+         call futures_conv_adj(1.5_dp, prm, 0.25_dp, 0.25_dp, merge(SETTLE_SOFR, SETTLE_EURODOLLAR, i == 3), &
+                               merge(RATE_ORDER_FIRST, RATE_ORDER_ZERO, i == 2), b1, b2, h1, h2, h0)
+         v = [v, b1, b2, h1, h2, h0]
+      end do
+      call compare('rates_conv_adj', v, 1e-9_dp, 1e-14_dp)
+      call calc_futures_rate('USD', prm, [0.001_dp, -0.002_dp, 0.0005_dp], [(1e-5_dp, i = 1, 8)], 1.1_dp, 0.0_dp, 1.0_dp, &
+                             1.25_dp, 0.25_dp, SETTLE_EURODOLLAR, RATE_ORDER_FIRST, fut, ct, pt, p0)
+      call compare('rates_futures_rate', [fut, ct, pt, p0], 1e-10_dp, 1e-14_dp)
+      call futures_conv_adj_dense(1.0_dp, prm, 0.0_dp, 0.25_dp, SETTLE_EURODOLLAR, RATE_ORDER_ZERO, &
+                                  generate_ttms_grid([1.0_dp]), d1, d2, h1v, h2v, h0v)
+      call compare('rates_conv_dense', [c_order(d1), c_order(d2), h1v, h0v], 1e-9_dp, 1e-14_dp)
+
+      ! double-exponential swaption and futures-option smiles
+      do k = 1, 2
+         pp = rates_model(merge(1.0_dp, -2.0_dp, k == 1))
+         fw = rates_forwards(pp, 2.0_dp)
+         allocate (ks(3))
+         do i = 1, 3
+            ks(i)%v = fw(i) + linspace(-0.015_dp, 0.015_dp, 7)
+         end do
+         call logsv_chain_de_pricer_swap(pp, generate_ttms_grid([2.0_dp]), 2.0_dp, fw, ks, pr, vols, order=RATE_ORDER_FIRST)
+         call compare(trim(merge('rates_de_swaption_1.0 ', 'rates_de_swaption_-2.0', k == 1)), [flatten(pr), flatten(vols)], &
+                      1e-8_dp, 1e-12_dp)
+         deallocate (ks)
+      end do
+      pp = rates_model(1.0_dp)
+      fw = rates_forwards(pp, 2.0_dp)
+      allocate (ks(3))
+      do i = 1, 3
+         ks(i)%v = fw(i) + linspace(-0.01_dp, 0.01_dp, 3)
+      end do
+      call logsv_chain_de_pricer_swap(pp, generate_ttms_grid([2.0_dp]), 2.0_dp, fw, ks, pr, vols, order=RATE_ORDER_SECOND, &
+                                      stiff=.true.)
+      call compare('rates_de_swaption_second_bdf', [flatten(pr), flatten(vols)], 1e-8_dp, 1e-12_dp)
+      deallocate (ks)
+      do stf = 0, 1
+         pq = rates_model(1.0_dp, 1.0_dp)
+         call logsv_chain_de_pricer_futures(pq, generate_ttms_grid([1.0_dp]), 1.0_dp, 0.045_dp, &
+                                            0.045_dp + [-0.01_dp, 0.0_dp, 0.01_dp], prices, ivols, order=RATE_ORDER_FIRST, &
+                                            stiff=stf == 1)
+         write (key, '(a,i1)') 'rates_de_futures_', stf
+         call compare(trim(key), [prices, ivols], 1e-8_dp, 1e-12_dp)
+      end do
+
+      ! Monte Carlo
+      fw = rates_forwards(prm, 2.0_dp)
+      allocate (ks(2))
+      ks(1)%v = fw(1) + [-0.005_dp, 0.0_dp, 0.005_dp]
+      ks(2)%v = fw(2) + [-0.005_dp, 0.0_dp, 0.005_dp]
+      call calc_mc_vols(prm, 1.0_dp, [2.0_dp, 5.0_dp], fw(1:2), ks, ['P', 'C', 'C'], 300, mp, mv, mu, md)
+      call compare('rates_mc_vols', [flatten(mp), flatten(mv), flatten(mu), flatten(md)], 1e-9_dp, 1e-13_dp)
+      deallocate (ks)
+      allocate (x(50, 3), y(50, 8))
+      x = 0.0_dp
+      y = 0.0_dp
+      call simulate_logsv_mf(prm, [0.5_dp], x, y, [(0.0_dp, i = 1, 50)], [(1.0_dp, i = 1, 50)], 50, xs, ys, is, ss, &
+                             MEASURE_ANNUITY, 7, ts_sw=default_swap_term_structure(0.5_dp, 2.0_dp))
+      call compare('rates_mc_mf_ANNUITY', [c_order(xs(:, :, 1)), c_order(ys(:, :, 1)), is(:, 1), ss(:, 1)], 1e-9_dp, 1e-14_dp)
+      call simulate_logsv_mf(prm, [0.5_dp], x, y, [(0.0_dp, i = 1, 50)], [(1.0_dp, i = 1, 50)], 50, xs, ys, is, ss, &
+                             MEASURE_FORWARD, 7, t_fwd=1.5_dp)
+      call compare('rates_mc_mf_FORWARD', [c_order(xs(:, :, 1)), c_order(ys(:, :, 1)), is(:, 1), ss(:, 1)], 1e-9_dp, 1e-14_dp)
+      deallocate (x, y)
+      pd = new_mf_rate_logsv_params(1.0_dp, 1.0_dp, 0.0_dp, 0.0_dp, &
+                                    term_structure_from_vec([0.0_dp, 1.0_dp, 2.0_dp, 3.0_dp, 5.0_dp], [0.0_dp, 0.0_dp, 0.0_dp]), &
+                                    term_structure_from_scalar([0.0_dp, 1.0_dp, 2.0_dp, 3.0_dp, 5.0_dp], 0.0_dp), &
+                                    reshape([0.01_dp, 0.009_dp, 0.008_dp], [1, 3]), &
+                                    reshape([1.0_dp, 0.9_dp, 0.8_dp, 0.9_dp, 1.0_dp, 0.9_dp, 0.8_dp, 0.9_dp, 1.0_dp], [3, 3]), &
+                                    nelson_siegel(0.55_dp, [2.0_dp, 5.0_dp, 10.0_dp]), 'USD', 'BY_YIELD')
+      allocate (x(20, 3), y(20, 8))
+      x = 0.0_dp
+      y = 0.0_dp
+      call simulate_logsv_mf(pd, [0.3_dp], x, y, [(0.0_dp, i = 1, 20)], [(1.0_dp, i = 1, 20)], 20, xs, ys, is, ss, &
+                             MEASURE_RISK_NEUTRAL, 3, bxs=[0.2_dp, 0.1_dp, 0.05_dp])
+      call compare('rates_mc_mf_dln', [c_order(xs(:, :, 1)), c_order(ys(:, :, 1)), is(:, 1)], 1e-9_dp, 1e-14_dp)
+      deallocate (x, y)
+      call compare('rates_mc_futures', simulate_logsv_futures_mf(0.5_dp, 1.0_dp, 1.0_dp, 0.25_dp, 0.5_dp, prm%ts, prm%c, &
+                   prm%beta%xs, prm%volvol%xs(:, 1), prm%basis, 0.5_dp, 0.75_dp, 'USD', 40, seed=5), 1e-10_dp, 1e-14_dp)
+      call simulate_logsv_x_vol([0.5_dp], [(0.0_dp, i = 1, 30)], [(0.0_dp, i = 1, 30)], [(0.0_dp, i = 1, 30)], &
+                                [(1.0_dp, i = 1, 30)], 1.0_dp, 0.3_dp, 0.4_dp, sts, [0.009_dp, 0.011_dp], [0.0_dp, 0.1_dp], &
+                                [0.2_dp, -0.1_dp], [0.3_dp, 0.25_dp], cheyette1d(0.03_dp), &
+                                default_swap_term_structure(0.5_dp, 2.0_dp), 'USD', 30, x1, y1, i1, s1, seed=11)
+      call compare('rates_mc_cheyette', [x1(:, 1), y1(:, 1), i1(:, 1), s1(:, 1)], 1e-10_dp, 1e-15_dp)
+      call simulate_logsv_x_vol([0.5_dp], [(0.0_dp, i = 1, 30)], [(0.0_dp, i = 1, 30)], [(0.0_dp, i = 1, 30)], &
+                                [(0.04_dp, i = 1, 30)], 1.0_dp, 0.3_dp, 0.0_dp, sts, [0.05_dp, 0.06_dp, 0.06_dp], &
+                                [0.0_dp, 0.1_dp, 0.1_dp], [0.2_dp, -0.1_dp, 0.0_dp], [0.3_dp, 0.25_dp, 0.25_dp], &
+                                cheyette1d(0.03_dp), default_swap_term_structure(0.5_dp, 2.0_dp), 'USD', 30, x1, y1, i1, s1, &
+                                is_heston=.true., is_annuity_measure=.true., seed=11)
+      call compare('rates_mc_heston', [x1(:, 1), y1(:, 1), i1(:, 1)], 1e-10_dp, 1e-15_dp)
+   end subroutine rates_cases
 
    function sort_abs(x) result(y)
       real(dp), intent(in) :: x(:)

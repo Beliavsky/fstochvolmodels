@@ -129,6 +129,9 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_rough_kernel` | `models/rough_logsv/{rough_kernel,kernel_fit}.py`: L2 kernel errors and optimal weights, European quadrature rules, moment-matched and positive kernel fits |
 | `svm_split_simulation` | `models/rough_logsv/split_simulation.py` and the rough chain pricers of `pricers/logsv_pricer.py`: drift ODE and diffusion splitting of the lifted rough LogSV |
 | `svm_rough_logsv` | `models/rough_logsv/{params,_classical_pde,history,multilevel}.py`, `pricers/rough_logsv_pricer.py`: H = 1/2 PDE, history solver, multilevel estimator and pricer |
+| `svm_rate_core` | `utils/rate_core.py`, `pricers/factor_hjm/{rate_evaluate,rate_logsv_ivols,double_exp_pricer}.py` and the normal implied vol of `vanilla_option_pricers`: curves, Hull-White helpers, normal and SABR-type vols, the double-exponential pricer |
+| `svm_factor_hjm` | `pricers/factor_hjm/{rate_factor_basis,rate_logsv_params}.py`: Cheyette, Nelson-Siegel and piecewise-exponential bases, single- and multi-factor parameters, annuity and T-forward measure transforms |
+| `svm_rate_logsv` | `pricers/factor_hjm/{rate_affine_expansion,rate_logsv_pricer,factor_hjm_pricer}.py`: MGF affine expansion, futures convexity, swaption and futures-option pricers, Monte Carlo |
 | `svm_lsv` | `models/lsv/{model,propagation,simulation}.py`, `pricers/lsv_mc_pricer.py`: leverage surfaces, backbone, fixed log-forward jumps, PDE propagation and Monte Carlo |
 | `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surfaces, parametric formulas and coefficients) |
 | `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
@@ -196,6 +199,13 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   nets and PCG64, so its prices agree with Python within their confidence intervals. Kernel
   nodes are optimized by projected BFGS instead of L-BFGS-B; the H = 0.3 three-node European
   rule reaches an L2 error within 15% of Python's.
+* **Factor HJM rates:** curves, bases, measure transforms (with scipy's RK45 dense output
+  reproduced for `t_eval`), the affine-expansion MGF by RK45 and BDF, the convexity adjustment,
+  the swaption and futures-option smiles and the seeded Monte Carlo simulations agree with
+  Python to between 1e-16 and 1e-12. The not-a-knot spline stands in for `splrep`/`splev`; the
+  SABR-type fit uses projected Levenberg-Marquardt instead of `curve_fit` and agrees to 6e-6.
+  Python paths that raise as written (`simulate_logsv_futures_MF2`, `logsv_mc_chain_pricer`,
+  `simulate_logsv_swap_approx_terminal`, `compute_mc_vars_payoff`) are not translated.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -203,17 +213,16 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   lies on the Feller boundary in a valley that is flat in kappa, where both fits have the same
   objective value to 1e-11.
 
-**`test_stochvolmodels`** holds 42 self-contained checks: the quickstart values, the Heston benchmark
+**`test_stochvolmodels`** holds 45 self-contained checks: the quickstart values, the Heston benchmark
 on the legacy grid and with controlled quadrature, a bit-level match with the Python simulation
 kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
-calibration modes, LSV Monte Carlo against the LSV PDE, a Hawkes calibration, and regime-switching Monte Carlo against Fourier.
+calibration modes, LSV Monte Carlo against the LSV PDE, a Hawkes calibration, regime-switching Monte Carlo against Fourier, and the documented factor HJM
+swaption smiles and annuity-measure bound.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers|fitters|rough} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers|fitters|rough|rates} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
 ## Not translated
 
-* Factor HJM rates,
-  estimation and forecasting, plotting, data
-  fetching and the paper replication scripts.
+* Estimation and forecasting, plotting, data fetching and the paper replication scripts.

@@ -24,6 +24,7 @@ program test_stochvolmodels
    call test_lsv_mc_vs_pde()
    call test_hawkes_calibration()
    call test_regime_switch_mc_vs_fourier()
+   call test_factor_hjm_documented_smiles()
 
    write (*, '(/,a,i0,a,i0,a)') 'tests passed: ', n_pass, ', failed: ', n_fail
    if (n_fail > 0) error stop 1
@@ -471,5 +472,55 @@ contains
       write (*, '(a,f6.2)') '   regime-switching MC vs Fourier: worst |diff|/(se + 0.01) = ', worst
       call check('regime-switching Monte Carlo prices within MC error of Fourier', worst < 4.0_dp)
    end subroutine test_regime_switch_mc_vs_fourier
+
+   !> docs/factor_hjm_stochastic_volatility: the first-order expansion smiles of the RDR Table 2
+   !> base scenario slope up for positive betas, down for negative betas, and quote the
+   !> documented 2y x 2y vols; the annuity-measure kappa2 bound holds for beta scale -4
+   subroutine test_factor_hjm_documented_smiles()
+      real(dp), parameter :: times(5) = [0.0_dp, 1.0_dp, 2.0_dp, 3.0_dp, 5.0_dp]
+      real(dp), parameter :: corr(3, 3) = reshape([1.0_dp, 0.99_dp, 0.97_dp, 0.99_dp, 1.0_dp, 0.98_dp, 0.97_dp, 0.98_dp, &
+                                                   1.0_dp], [3, 3])
+      real(dp), parameter :: tenors(3) = [2.0_dp, 5.0_dp, 10.0_dp]
+      type(mf_rate_logsv_params_t) :: p
+      type(vec_t) :: ks(3)
+      type(vec_t), allocatable :: pr(:), vols(:)
+      real(dp), allocatable :: a(:, :), k0(:), k1(:), k2(:), be(:, :), vv(:), sw(:)
+      real(dp) :: fw(3), v0(1), z1(1, 3), z2(1, 8), scales(2), kap(3)
+      logical :: ok_up, ok_down, ok_quote
+      integer :: s, i
+      scales = [1.0_dp, -2.0_dp]
+      ok_up = .true.; ok_down = .true.; ok_quote = .true.
+      z1 = 0.0_dp
+      z2 = 0.0_dp
+      do s = 1, 2
+         p = new_mf_rate_logsv_params(1.0_dp, 1.0_dp, 0.25_dp, 0.5_dp, term_structure_from_vec(times, scales(s)*[0.2_dp, &
+                                      0.2_dp, 0.2_dp]), term_structure_from_scalar(times, 0.2_dp), &
+                                      reshape([0.01_dp, 0.01_dp, 0.01_dp], [1, 3]), corr, &
+                                      nelson_siegel(0.55_dp, tenors), 'USD', 'BY_YIELD')
+         do i = 1, 3
+            call p%basis%swap_rate(2.0_dp, default_swap_term_structure(2.0_dp, tenors(i)), z1, z2, 'USD', v0)
+            fw(i) = v0(1)
+            ks(i)%v = fw(i) + linspace(-0.015_dp, 0.015_dp, 7)
+         end do
+         call logsv_chain_de_pricer_swap(p, generate_ttms_grid([2.0_dp]), 2.0_dp, fw, ks, pr, vols, order=RATE_ORDER_FIRST)
+         do i = 1, 3
+            if (s == 1) ok_up = ok_up .and. all(vols(i)%v(2:) - vols(i)%v(:6) > 0.0_dp)
+            if (s == 2) ok_down = ok_down .and. all(vols(i)%v(2:) - vols(i)%v(:6) < 0.0_dp)
+         end do
+         if (s == 1) ok_quote = all(abs(1e4_dp*vols(1)%v([1, 4, 7]) - [96.94_dp, 105.58_dp, 116.48_dp]) <= 0.01_dp)
+         if (s == 2) ok_quote = ok_quote .and. all(abs(1e4_dp*vols(1)%v([1, 4, 7]) - [126.62_dp, 104.77_dp, 90.40_dp]) <= 0.01_dp)
+      end do
+      call check('factor HJM smiles slope with the volatility beta', ok_up .and. ok_down)
+      call check('factor HJM 2y x 2y smile matches the documented vols', ok_quote)
+      p = new_mf_rate_logsv_params(1.0_dp, 1.0_dp, 0.25_dp, 0.5_dp, term_structure_from_vec(times, -4.0_dp*[0.2_dp, 0.2_dp, &
+                                   0.2_dp]), term_structure_from_scalar(times, 0.2_dp), reshape([0.01_dp, 0.01_dp, 0.01_dp], [1, 3]), &
+                                   corr, nelson_siegel(0.55_dp, tenors), 'USD', 'BY_YIELD')
+      do i = 1, 3
+         call p%transform_qa_params(2.0_dp, tenors(i), generate_ttms_grid([2.0_dp]), a, k0, k1, k2, be, vv, sw)
+         kap(i) = minval(k2)
+      end do
+      call check('factor HJM annuity-measure kappa2 matches the documented bound', &
+                 all(abs(kap - [0.4704_dp, 0.4551_dp, 0.4288_dp]) <= 1e-4_dp))
+   end subroutine test_factor_hjm_documented_smiles
 
 end program test_stochvolmodels

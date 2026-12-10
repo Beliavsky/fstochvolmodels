@@ -64,7 +64,28 @@ module svm_ode
    integer, parameter :: error_estimator_order = 4
    real(dp), parameter :: safety = 0.9_dp, min_factor = 0.2_dp, max_factor = 10.0_dp
 
-   public :: solve_rk45, rk45_a, rk45_b, solve_bdf
+   public :: solve_rk45, rk45_a, rk45_b, solve_bdf, rk45_dense_eval
+
+   !> continuous RK45 solution (scipy OdeSolution of RkDenseOutput pieces): step k covers
+   !> [ts(k), ts(k+1)] with y = y_old(:, k) + h(k) Q(:, :, k) [x, x^2, x^3, x^4]
+   type, public :: rk45_dense_t
+      real(dp), allocatable :: ts(:), h(:)
+      complex(dp), allocatable :: y_old(:, :), q(:, :, :)
+      integer :: n_segments = 0
+   end type rk45_dense_t
+
+   !> dense-output matrix P of scipy's RK45
+   real(dp), parameter :: rk45_p(7, 4) = reshape([ &
+      1.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, &
+      -8048581381.0_dp/2820520608.0_dp, 0.0_dp, 131558114200.0_dp/32700410799.0_dp, &
+      -1754552775.0_dp/470086768.0_dp, 127303824393.0_dp/49829197408.0_dp, -282668133.0_dp/205662961.0_dp, &
+      40617522.0_dp/29380423.0_dp, &
+      8663915743.0_dp/2820520608.0_dp, 0.0_dp, -68118460800.0_dp/10900136933.0_dp, &
+      14199869525.0_dp/1410260304.0_dp, -318862633887.0_dp/49829197408.0_dp, 2019193451.0_dp/616988883.0_dp, &
+      -110615467.0_dp/29380423.0_dp, &
+      -12715105075.0_dp/11282082432.0_dp, 0.0_dp, 87487479700.0_dp/32700410799.0_dp, &
+      -10690763975.0_dp/1880347072.0_dp, 701980252875.0_dp/199316789632.0_dp, -1453857185.0_dp/822651844.0_dp, &
+      69997945.0_dp/29380423.0_dp], [7, 4])
 
    integer, parameter :: BDF_MAX_ORDER = 5, NEWTON_MAXITER = 4
    real(dp), parameter :: BDF_MIN_FACTOR = 0.2_dp, BDF_MAX_FACTOR = 10.0_dp
@@ -78,7 +99,8 @@ contains
 
    !> integrate from t0 to t1 starting at y; on return y holds y(t1).
    !> success is false if the step size underflows or the solution becomes non-finite.
-   subroutine solve_rk45(sys, t0, t1, y, success, rtol, atol, nfev, nsteps, t_hist, y_hist)
+   subroutine solve_rk45(sys, t0, t1, y, success, rtol, atol, nfev, nsteps, t_hist, y_hist, max_step, t_eval, y_eval, &
+                         dense)
       class(ode_system_t), intent(inout) :: sys
       real(dp), intent(in) :: t0, t1
       complex(dp), intent(inout) :: y(:)
@@ -88,15 +110,38 @@ contains
       !> accepted time points (including t0) and states y_hist(:, k) at t_hist(k)
       real(dp), allocatable, intent(out), optional :: t_hist(:)
       complex(dp), allocatable, intent(out), optional :: y_hist(:, :)
+      !> largest step (scipy max_step)
+      real(dp), intent(in), optional :: max_step
+      !> increasing times in [t0, t1] (t0 < t1) at which to sample the dense interpolant
+      real(dp), intent(in), optional :: t_eval(:)
+      complex(dp), allocatable, intent(out), optional :: y_eval(:, :)
+      !> the dense solution over [t0, t1]
+      type(rk45_dense_t), intent(out), optional :: dense
       complex(dp), dimension(size(y)) :: f, f1, y_new, f_new, scale_c
       real(dp), allocatable :: th(:)
       complex(dp), allocatable :: yh(:, :)
       complex(dp) :: k(size(y), 7)
       real(dp) :: rt, at, t, h_abs, h, t_new, direction, err_norm, factor, min_step, d0, d1, d2, h0, h1
-      real(dp) :: interval, scale(size(y))
-      logical :: accepted, rejected
-      integer :: nf, ns
+      real(dp) :: interval, scale(size(y)), mstep, t_old
+      complex(dp) :: qm(size(y), 4)
+      logical :: accepted, rejected, need_q
+      integer :: nf, ns, ie, i, j
       rt = ode_rtol; at = ode_atol
+      mstep = huge(1.0_dp)
+      if (present(max_step)) mstep = max_step
+      need_q = present(t_eval) .or. present(dense)
+      ie = 1
+      if (present(t_eval)) then
+         allocate (y_eval(size(y), size(t_eval)))
+         if (size(t_eval) > 0) then
+            if (t_eval(1) < min(t0, t1) .or. t_eval(size(t_eval)) > max(t0, t1) .or. t1 < t0) &
+               error stop 'solve_rk45: t_eval must be increasing within [t0, t1]'
+         end if
+      end if
+      if (present(dense)) then
+         allocate (dense%ts(1), dense%h(0), dense%y_old(size(y), 0), dense%q(size(y), 4, 0))
+         dense%ts(1) = t0
+      end if
       if (present(rtol)) rt = rtol
       if (present(atol)) at = atol
       success = .true.
@@ -134,11 +179,15 @@ contains
       else
          h1 = (0.01_dp/max(d1, d2))**(1.0_dp/(error_estimator_order + 1))
       end if
-      h_abs = min(100.0_dp*h0, h1, interval)
+      h_abs = min(100.0_dp*h0, h1, interval, mstep)
 
       do while (direction*(t - t1) < 0.0_dp)
          min_step = 10.0_dp*abs(nearest(t, direction) - t)
-         if (h_abs < min_step) h_abs = min_step
+         if (h_abs > mstep) then
+            h_abs = mstep
+         else if (h_abs < min_step) then
+            h_abs = min_step
+         end if
          accepted = .false.; rejected = .false.
          do while (.not. accepted)
             if (h_abs < min_step) then
@@ -185,6 +234,28 @@ contains
             end if
          end do
          if (.not. success) exit
+         if (need_q) then
+            do j = 1, 4
+               do i = 1, size(y)
+                  qm(i, j) = sum(k(i, :)*rk45_p(:, j))
+               end do
+            end do
+         end if
+         t_old = t
+         if (present(t_eval)) then
+            do while (ie <= size(t_eval))
+               if (t_eval(ie) > t_new) exit
+               y_eval(:, ie) = dense_value(y, qm, t_old, h, t_eval(ie))
+               ie = ie + 1
+            end do
+         end if
+         if (present(dense)) then
+            dense%ts = [dense%ts, t_new]
+            dense%h = [dense%h, h]
+            dense%y_old = reshape([dense%y_old, y], [size(y), size(dense%h)])
+            dense%q = reshape([dense%q, qm], [size(y), 4, size(dense%h)])
+            dense%n_segments = size(dense%h)
+         end if
          t = t_new
          y = y_new
          f = f_new
@@ -202,6 +273,33 @@ contains
       if (present(nfev)) nfev = nf
       if (present(nsteps)) nsteps = ns
    end subroutine solve_rk45
+
+   !> RkDenseOutput: y_old + h Q [x, x^2, x^3, x^4] with x = (t - t_old)/h
+   pure function dense_value(y_old, qm, t_old, h, t) result(v)
+      complex(dp), intent(in) :: y_old(:), qm(:, :)
+      real(dp), intent(in) :: t_old, h, t
+      complex(dp) :: v(size(y_old))
+      real(dp) :: x, p(4)
+      x = (t - t_old)/h
+      p(1) = x
+      p(2) = p(1)*x
+      p(3) = p(2)*x
+      p(4) = p(3)*x
+      v = h*(qm(:, 1)*p(1) + qm(:, 2)*p(2) + qm(:, 3)*p(3) + qm(:, 4)*p(4)) + y_old
+   end function dense_value
+
+   !> evaluate the dense solution at t (scipy OdeSolution: segment searchsorted(ts, t, 'left') - 1,
+   !> clipped to the existing segments; ascending integration only)
+   function rk45_dense_eval(dense, t) result(v)
+      type(rk45_dense_t), intent(in) :: dense
+      real(dp), intent(in) :: t
+      complex(dp) :: v(size(dense%y_old, 1))
+      integer :: seg
+      if (dense%n_segments == 0) error stop 'rk45_dense_eval: empty solution'
+      seg = count(dense%ts < t)        ! searchsorted left, minus one, plus one for 1-based
+      seg = min(max(seg, 1), dense%n_segments)
+      v = dense_value(dense%y_old(:, seg), dense%q(:, :, seg), dense%ts(seg), dense%h(seg), t)
+   end function rk45_dense_eval
 
 
    !> forward-difference Jacobian d f_i / d y_j (used when a system does not supply one)
