@@ -16,6 +16,7 @@ SECTION is one of
     hawkes      Hawkes jump-diffusion: Fourier prices with and without the risk kernel, seeded Monte Carlo
     regime      regime-switching LogSV: equilibrium, risk-neutral state, transforms, chain prices
     discrete    TGARCH recursion and correlated local-vol basket: exact parts and Monte Carlo moments
+    products    payoffs, accumulator state and PDE quotes, barrier monitoring, BRC marks
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -861,6 +862,90 @@ def section_discrete():
     put("basket_times", paths.observation_times)
 
 
+def basket_market():
+    from stochvolmodels.models.basket.model import CorrelatedLocalVolModel
+    from stochvolmodels.models.lsv.local_vol import LocalVolSurface
+    from stochvolmodels.pde_solvers import Grid1D
+    axis = Grid1D.uniform(-1.0, 1.0, 5)
+    sa = LocalVolSurface(np.array([0.5, 1.0]), axis, np.array([[0.30, 0.25, 0.20, 0.18, 0.17], [0.28, 0.24, 0.2, 0.19, 0.18]]))
+    sb = LocalVolSurface(np.array([1.0]), axis, np.array([[0.35, 0.3, 0.25, 0.24, 0.24]]))
+    return CorrelatedLocalVolModel(asof="t0", asset_ids=("A", "B"), currencies=("USD", "EUR"), settlement_currency="USD",
+                                   surfaces=(sa, sb), curve_times=[0.0, 0.4, 1.0],
+                                   forward_levels=[[100.0, 50.0], [101.0, 50.2], [103.0, 50.5]],
+                                   correlation=[[1.0, 0.6], [0.6, 1.0]], fx_vols=[0.0, 0.1],
+                                   equity_fx_correlations=[0.0, 0.5])
+
+
+def section_products():
+    from stochvolmodels.products.payoffs import _vanilla_payoff
+    from stochvolmodels.utils.config import OptionType
+    from stochvolmodels.products.accumulator import AccumulatorTerms, AccumulatorState, AccumulatorDirection
+    from stochvolmodels.pricers.accumulator import (
+        quote_accumulator_strike, value_accumulator, AccumulatorPdeConfig)
+    from stochvolmodels.products.barrier_reverse_convertible import BrcTerms, BrcState, Monitoring, TouchState
+    from stochvolmodels.pricers.barrier_reverse_convertible import value_brc, quote_brc_coupon, BrcConfig
+    from stochvolmodels.pricers._barrier_monitoring import barrier_hit_weights
+    from stochvolmodels.models.lsv.simulation import LSVMonteCarloConfig
+
+    u = np.array([80.0, 95.0, 100.0, 110.0])
+    put("prod_vanilla", np.r_[_vanilla_payoff(u, strike=100.0, option_type=OptionType.CALL),
+                              _vanilla_payoff(u, strike=100.0, option_type=OptionType.PUT)])
+    model = basket_market()
+    fix = np.arange(1, 14) / 52.0
+    pay = np.array([4, 8, 13]) / 52.0
+    idx = np.array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2])
+    terms = AccumulatorTerms(asset_id="A", direction=AccumulatorDirection.ACCUMULATOR, original_spot=100.0,
+                             barrier=106.0, notional=1.0e6, currency="USD", fixing_times=fix, payment_times=pay,
+                             payment_indices=idx)
+    dec = AccumulatorTerms(asset_id="A", direction=AccumulatorDirection.DECUMULATOR, original_spot=100.0,
+                           barrier=94.0, notional=1.0e6, currency="USD", fixing_times=fix, payment_times=pay,
+                           payment_indices=idx)
+    put("acc_cash", np.r_[terms.fixing_cash(np.array([90.0, 99.0, 101.0]), 0.97),
+                          dec.fixing_cash(np.array([90.0, 99.0, 101.0]), 1.03)])
+    st = AccumulatorState.at_issue(terms, "t0")
+    st1, paid1 = st.advance(terms, asof="t1", elapsed=5.0 / 52.0, closes=np.array([99.0, 101.0, np.nan, 98.0, 102.0]),
+                            strike_ratio=0.97)
+    st2, paid2 = AccumulatorState.at_issue(terms, "t0").advance(
+        terms, asof="t2", elapsed=6.0 / 52.0, closes=np.array([99.0, 101.0, 97.0, 98.0, 107.0, 99.0]), strike_ratio=0.97)
+    put("acc_state", np.r_[st1.fixed_unpaid, paid1, float(st1.stopped), float(st1.history_complete),
+                           st2.fixed_unpaid, paid2, float(st2.stopped), st2.outstanding_payments(terms)])
+    cfg = AccumulatorPdeConfig(nodes=401, half_width=1.0, substeps=2, max_refinements=2, pv_tolerance_bp=50.0,
+                               strike_tolerance_bp=50.0)
+    dfs = np.exp(-0.03 * pay)
+    q = quote_accumulator_strike(terms, model, discount_factors=dfs, discount_currency="USD", config=cfg)
+    d = q.diagnostics
+    put("acc_quote", [q.strike_ratio, q.par_residual, d.nodes, d.half_width, d.substeps, d.refinements,
+                      d.peak_negative_mass, d.peak_mass_error, d.pv_change_bp, d.strike_change_bp] + list(d.survival))
+    qd = quote_accumulator_strike(dec, model, discount_factors=dfs, discount_currency="USD", config=cfg)
+    put("acc_quote_dec", [qd.strike_ratio, qd.par_residual] + list(qd.diagnostics.survival))
+    live = AccumulatorState(asof="t0", elapsed=2.0 / 52.0, fixed_unpaid=np.array([1500.0, 0.0, 0.0]))
+    v = value_accumulator(terms, live, model, strike_ratio=0.97, discount_factors=dfs, discount_currency="USD",
+                          config=cfg)
+    put("acc_value", [v.value, v.future_fixings_pv, v.fixed_unpaid_pv, v.diagnostics.refinements] +
+        list(v.diagnostics.survival))
+
+    a = np.arange(60, dtype=float).reshape(6, 5, 2)
+    lv = 100.0 * np.exp(np.cumsum(0.02 * np.sin(1.7 * a + 0.3), axis=1))
+    cv = np.cumsum(np.full((6, 5, 2), 0.0004), axis=1) - 0.0004
+    eligible = np.ones((4, 2), dtype=bool)
+    eligible[1, 0] = False
+    put("prod_bridge", barrier_hit_weights(lv, cv, np.array([0, 1]), np.array([97.0, 96.5]), eligible).ravel())
+
+    bt = BrcTerms(asset_ids=("A", "B"), fixings=np.array([100.0, 50.0]), barriers=np.array([70.0, 35.0]),
+                  fixing_time=1.0, payment_time=1.0, currency="USD")
+    paid = value_brc(bt, BrcState(asof="t0", touch=TouchState.CLEAR, paid=False), model, coupon=0.05,
+                     discount_factor=0.97, discount_currency="USD",
+                     config=BrcConfig(mc=LSVMonteCarloConfig(paths=20000, seed=3, steps_per_year=252),
+                                      groups_per_block=2500, max_refinement=0))
+    put("brc_mc", [paid.value, paid.standard_error, paid.expected_loss, paid.loss_error])
+    put("brc_mc_bounds", [paid.hit_probability, paid.loss_bounds[0], paid.loss_bounds[1]])
+    past = BrcTerms(asset_ids=("A", "B"), fixings=np.array([100.0, 50.0]), barriers=np.array([70.0, 35.0]),
+                    fixing_time=-0.1, payment_time=0.2, currency="USD")
+    fx = value_brc(past, BrcState(asof="t0", touch=TouchState.HIT, final_levels=np.array([80.0, 45.0])), model,
+                   coupon=0.05, discount_factor=0.99, discount_currency="USD")
+    put("brc_fixed", [fx.value, fx.redemption_pv, fx.coupon_pv, fx.expected_loss, fx.hit_probability])
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
@@ -868,5 +953,6 @@ if __name__ == "__main__":
          "prepared": section_prepared, "pde": section_pde, "jumps": section_jumps,
          "lsv": section_lsv, "terminal": section_terminal,
          "hawkes": section_hawkes, "regime": section_regime,
-         "discrete": section_discrete}[section]()
+         "discrete": section_discrete,
+         "products": section_products}[section]()
     print(f"wrote section {section} to {path}")

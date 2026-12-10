@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,12 +40,13 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(11) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(12) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
                                               'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt', &
-                                              'test/reference/python_regime.txt', 'test/reference/python_discrete.txt']
+                                              'test/reference/python_regime.txt', 'test/reference/python_discrete.txt', &
+                                              'test/reference/python_products.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -66,6 +67,7 @@ program test_python_reference
    call hawkes_cases()
    call regime_cases()
    call discrete_cases()
+   call products_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -1157,6 +1159,131 @@ contains
       v = [v, cov/sqrt(sum((la - sum(la)/size(la))**2)*sum((lb - sum(lb)/size(lb))**2))]
       call compare_mc('basket_mc', v, 1, 0.02_dp)
    end subroutine discrete_cases
+
+   function basket_market() result(bm)
+      type(correlated_local_vol_model_t) :: bm
+      type(local_vol_surface_t) :: sa, sb
+      sa = new_local_vol_surface([0.5_dp, 1.0_dp], grid1d_uniform(-1.0_dp, 1.0_dp, 5), &
+                                 transpose(reshape([0.30_dp, 0.25_dp, 0.20_dp, 0.18_dp, 0.17_dp, &
+                                                    0.28_dp, 0.24_dp, 0.2_dp, 0.19_dp, 0.18_dp], [5, 2])))
+      sb = new_local_vol_surface([1.0_dp], grid1d_uniform(-1.0_dp, 1.0_dp, 5), &
+                                 reshape([0.35_dp, 0.3_dp, 0.25_dp, 0.24_dp, 0.24_dp], [1, 5]))
+      bm = new_correlated_local_vol_model('t0', ['A', 'B'], ['USD', 'EUR'], 'USD', [sa, sb], [0.0_dp, 0.4_dp, 1.0_dp], &
+                                          transpose(reshape([100.0_dp, 50.0_dp, 101.0_dp, 50.2_dp, 103.0_dp, 50.5_dp], &
+                                                            [2, 3])), &
+                                          reshape([1.0_dp, 0.6_dp, 0.6_dp, 1.0_dp], [2, 2]), [0.0_dp, 0.1_dp], &
+                                          [0.0_dp, 0.5_dp])
+   end function basket_market
+
+   !> payoffs, accumulator state and PDE quotes, barrier monitoring and BRC marks
+   subroutine products_cases()
+      use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
+      type(correlated_local_vol_model_t) :: model
+      type(accumulator_terms_t) :: terms, dec
+      type(accumulator_state_t) :: st, st1, st2, live
+      type(accumulator_pde_config_t) :: cfg
+      type(accumulator_quote_t) :: q
+      type(accumulator_value_t) :: v
+      type(brc_terms_t) :: bt, past
+      type(brc_state_t) :: bs
+      type(brc_value_t) :: bv
+      type(brc_config_t) :: bc
+      real(dp) :: fix(13), pay(3), dfs(3), u(4), paid1, paid2, nan_, lv(6, 5, 2), cv(6, 5, 2)
+      logical :: eligible(4, 2)
+      integer :: idx(13), k
+      nan_ = ieee_value(1.0_dp, ieee_quiet_nan)
+      u = [80.0_dp, 95.0_dp, 100.0_dp, 110.0_dp]
+      call compare('prod_vanilla', [vanilla_payoff(u, 100.0_dp, 'C'), vanilla_payoff(u, 100.0_dp, 'P')], 0.0_dp, 1e-300_dp)
+      model = basket_market()
+      fix = [(k/52.0_dp, k = 1, 13)]
+      pay = [4.0_dp, 8.0_dp, 13.0_dp]/52.0_dp
+      idx = [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3]
+      terms = new_accumulator_terms('A', DIRECTION_ACCUMULATOR, 100.0_dp, 106.0_dp, 1.0e6_dp, 'USD', fix, pay, idx)
+      dec = new_accumulator_terms('A', DIRECTION_DECUMULATOR, 100.0_dp, 94.0_dp, 1.0e6_dp, 'USD', fix, pay, idx)
+      call compare('acc_cash', [terms%fixing_cash([90.0_dp, 99.0_dp, 101.0_dp], 0.97_dp), &
+                   dec%fixing_cash([90.0_dp, 99.0_dp, 101.0_dp], 1.03_dp)], 1e-14_dp, 1e-9_dp)
+      st = accumulator_state_at_issue(terms, 't0')
+      call st%advance(terms, 't1', 5.0_dp/52.0_dp, [99.0_dp, 101.0_dp, nan_, 98.0_dp, 102.0_dp], 0.97_dp, st1, paid1)
+      call st%advance(terms, 't2', 6.0_dp/52.0_dp, [99.0_dp, 101.0_dp, 97.0_dp, 98.0_dp, 107.0_dp, 99.0_dp], 0.97_dp, &
+                      st2, paid2)
+      call compare('acc_state', [st1%fixed_unpaid, paid1, merge(1.0_dp, 0.0_dp, st1%stopped), &
+                   merge(1.0_dp, 0.0_dp, st1%history_complete), st2%fixed_unpaid, paid2, merge(1.0_dp, 0.0_dp, st2%stopped), &
+                   real(st2%outstanding_payments(terms) - 1, dp)], 1e-14_dp, 1e-9_dp)
+      cfg = accumulator_pde_config_t(nodes=401, half_width=1.0_dp, substeps=2, max_refinements=2, pv_tolerance_bp=50.0_dp, &
+                                     strike_tolerance_bp=50.0_dp)
+      dfs = exp(-0.03_dp*pay)
+      q = quote_accumulator_strike(terms, model, dfs, 'USD', cfg)
+      call compare('acc_quote', [q%strike_ratio, q%par_residual, real(q%diagnostics%nodes, dp), q%diagnostics%half_width, &
+                   real(q%diagnostics%substeps, dp), real(q%diagnostics%refinements, dp), q%diagnostics%peak_negative_mass, &
+                   q%diagnostics%peak_mass_error, q%diagnostics%pv_change_bp, q%diagnostics%strike_change_bp, &
+                   q%diagnostics%survival], 1e-9_dp, 2e-9_dp)
+      q = quote_accumulator_strike(dec, model, dfs, 'USD', cfg)
+      call compare('acc_quote_dec', [q%strike_ratio, q%par_residual, q%diagnostics%survival], 1e-9_dp, 2e-9_dp)
+      live%asof = 't0'
+      live%elapsed = 2.0_dp/52.0_dp
+      live%fixed_unpaid = [1500.0_dp, 0.0_dp, 0.0_dp]
+      v = value_accumulator(terms, live, model, 0.97_dp, dfs, 'USD', cfg)
+      call compare('acc_value', [v%value, v%future_fixings_pv, v%fixed_unpaid_pv, real(v%diagnostics%refinements, dp), &
+                   v%diagnostics%survival], 1e-9_dp, 1e-7_dp)
+
+      ! deterministic bridge inputs: cumulative log steps 0.02 sin(1.7 a + 0.3), a = C-order index
+      do k = 0, 59
+         lv(k/10 + 1, mod(k/2, 5) + 1, mod(k, 2) + 1) = 0.02_dp*sin(1.7_dp*k + 0.3_dp)
+      end do
+      do k = 2, 5
+         lv(:, k, :) = lv(:, k - 1, :) + lv(:, k, :)
+      end do
+      lv = 100.0_dp*exp(lv)
+      do k = 1, 5
+         cv(:, k, :) = 0.0004_dp*k - 0.0004_dp
+      end do
+      eligible = .true.
+      eligible(2, 1) = .false.
+      call compare('prod_bridge', c_order(barrier_hit_weights(lv, cv, [1, 2], [97.0_dp, 96.5_dp], eligible)), &
+                   1e-13_dp, 1e-16_dp)
+      call bridge_case()
+
+      bt = new_brc_terms(['A', 'B'], [100.0_dp, 50.0_dp], [70.0_dp, 35.0_dp], 1.0_dp, 1.0_dp, 'USD')
+      bs%asof = 't0'
+      bs%touch = TOUCH_CLEAR
+      bc%mc = lsv_mc_config_t(paths=20000, seed=3, steps_per_year=252)
+      bc%groups_per_block = 2500
+      bc%max_refinement = 0
+      bv = value_brc(bt, bs, model, 0.05_dp, 0.97_dp, 'USD', bc)
+      call compare_mc('brc_mc', [bv%value, bv%standard_error, bv%expected_loss, bv%loss_error], 0, 1.0_dp)
+      call compare('brc_mc_bounds', [bv%hit_probability, bv%loss_bounds], 0.15_dp, 0.01_dp)
+      past = new_brc_terms(['A', 'B'], [100.0_dp, 50.0_dp], [70.0_dp, 35.0_dp], -0.1_dp, 0.2_dp, 'USD')
+      bs%touch = TOUCH_HIT
+      bs%has_final_levels = .true.
+      bs%final_levels = [80.0_dp, 45.0_dp]
+      bv = value_brc(past, bs, model, 0.05_dp, 0.99_dp, 'USD')
+      call compare('brc_fixed', [bv%value, bv%redemption_pv, bv%coupon_pv, bv%expected_loss, bv%hit_probability], &
+                   1e-14_dp, 1e-15_dp)
+   end subroutine products_cases
+
+   !> Brownian-bridge weights on deterministic inputs (the Python levels use its own
+   !> generator, so this checks structure: forced hits and the bound ordering)
+   subroutine bridge_case()
+      real(dp) :: lv(3, 5, 2), cv(3, 5, 2)
+      real(dp), allocatable :: w(:, :)
+      logical :: eligible(4, 2)
+      integer :: t
+      do t = 1, 5
+         lv(:, t, 1) = [100.0_dp, 99.0_dp, 98.0_dp] - 0.2_dp*t
+         lv(:, t, 2) = [101.0_dp, 96.0_dp, 120.0_dp] + 0.1_dp*t
+         cv(:, t, :) = 0.0004_dp*(t - 1)
+      end do
+      eligible = .true.
+      eligible(2, 1) = .false.
+      w = barrier_hit_weights(lv, cv, [1, 2], [97.0_dp, 96.5_dp], eligible)
+      if (all(w(:, 1) <= w(:, 2) + 1e-15_dp) .and. all(w(:, 2) <= w(:, 3) + 1e-15_dp) .and. w(2, 1) == 1.0_dp) then
+         n_pass = n_pass + 1
+         write (*, '(a)') 'PASS prod_bridge_structure'
+      else
+         n_fail = n_fail + 1
+         write (*, '(a)') 'FAIL prod_bridge_structure'
+      end if
+   end subroutine bridge_case
 
    subroutine lsv_pde_case(key, pricer, m, chain)
       character(len=*), intent(in) :: key
