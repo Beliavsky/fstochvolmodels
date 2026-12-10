@@ -23,6 +23,7 @@ program test_stochvolmodels
    call test_calibration_modes()
    call test_lsv_mc_vs_pde()
    call test_hawkes_calibration()
+   call test_regime_switch_mc_vs_fourier()
 
    write (*, '(/,a,i0,a,i0,a)') 'tests passed: ', n_pass, ', failed: ', n_fail
    if (n_fail > 0) error stop 1
@@ -434,5 +435,41 @@ contains
       write (*, '(a,es9.2,a,es9.2)') '   Hawkes calibration max IV error: start ', err0, ', fitted ', err1
       call check('Hawkes calibration reduces the IV error tenfold', err1 < 0.1_dp*err0)
    end subroutine test_hawkes_calibration
+
+   !> regime-switching LogSV: Monte Carlo under the induced Q dynamics against Fourier prices
+   subroutine test_regime_switch_mc_vs_fourier()
+      type(regime_switch_params_t) :: p
+      type(regime_dynamics_t) :: d(2)
+      type(equilibrium_solution_t) :: eq
+      type(option_chain_t) :: chain
+      type(vec_t), allocatable :: g(:), s(:), mc(:), se(:)
+      real(dp) :: worst
+      integer :: r, i
+      d(1) = regime_dynamics_t(theta=0.15_dp, kappa1=2.6949_dp, kappa2=10.0107_dp, beta=-1.5082_dp, volvol=0.8503_dp)
+      d(2) = d(1)
+      d(2)%theta = 0.225_dp
+      p = new_regime_switch_params(0.15_dp, d, [regime_transition_t(0.10_dp, -0.25_dp/0.75_dp), &
+                                   regime_transition_t(1.00_dp, 0.15_dp/1.15_dp)], &
+                                   crra_risk_premia_t(utility_power=-0.5_dp, agent_horizon=3.0_dp))
+      eq = solve_regime_switch_equilibrium(p)
+      chain = new_option_chain([0.25_dp, 1.0_dp], [100.0_dp, 100.0_dp], &
+                               [vec_t([85.0_dp, 95.0_dp, 100.0_dp, 105.0_dp, 115.0_dp]), &
+                                vec_t([75.0_dp, 90.0_dp, 100.0_dp, 110.0_dp, 125.0_dp])], &
+                               [cvec_t(['P ', 'P ', 'C ', 'C ', 'C ']), cvec_t(['P ', 'P ', 'C ', 'C ', 'C '])])
+      call regime_switch_logsv_chain_pricer(p, chain, g, s, eq)
+      worst = 0.0_dp
+      do r = 1, 2
+         call regime_switch_logsv_mc_chain_pricer(p, chain, mc, se, initial_regime=r, nb_path=40000, seed=5, eq=eq)
+         do i = 1, 2
+            if (r == 1) then
+               worst = max(worst, maxval(abs(mc(i)%v - g(i)%v)/(se(i)%v + 0.01_dp)))
+            else
+               worst = max(worst, maxval(abs(mc(i)%v - s(i)%v)/(se(i)%v + 0.01_dp)))
+            end if
+         end do
+      end do
+      write (*, '(a,f6.2)') '   regime-switching MC vs Fourier: worst |diff|/(se + 0.01) = ', worst
+      call check('regime-switching Monte Carlo prices within MC error of Fourier', worst < 4.0_dp)
+   end subroutine test_regime_switch_mc_vs_fourier
 
 end program test_stochvolmodels

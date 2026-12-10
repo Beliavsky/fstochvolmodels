@@ -115,6 +115,7 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_tdist` | `models/tdist/*.py`, `pricers/tdist/analytics.py`, `pricers/tdist_pricer.py`: floored Student-t law, martingale drift, prices, t-vols, per-slice calibration |
 | `svm_inverse_gamma` | `models/inverse_gamma/terminal.py`, `pricers/inverse_gamma_pricer.py`: inverse-gamma/normal mixture on a generalized Gauss-Laguerre rule |
 | `svm_hawkes_jd` | `models/hawkes_jd/*.py`, `pricers/hawkes_jd_pricer.py`: Riccati transform, Fourier prices with and without the risk kernel, calibrations, Monte Carlo |
+| `svm_regime_logsv` | `models/regime_logsv/*.py`, `pricers/regime_switch_logsv_pricer.py`: CRRA equilibrium, induced risk-neutral state, state-conditional transforms and prices, Monte Carlo |
 | `svm_lsv` | `models/lsv/{model,propagation,simulation}.py`, `pricers/lsv_mc_pricer.py`: leverage surfaces, backbone, fixed log-forward jumps, PDE propagation and Monte Carlo |
 | `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surfaces, parametric formulas and coefficients) |
 | `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
@@ -158,6 +159,10 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   shifts and prices to about 1e-11.
 * **Hawkes jump-diffusion:** Fourier prices, implied vols and risk-kernel forwards agree with
   Python to about 1e-14, and seeded Monte Carlo paths match it exactly.
+* **Regime-switching LogSV:** equilibrium coefficients and induced states agree with Python to
+  about 1e-12, state-conditional log MGFs to 1e-10 and chain prices to 1e-12. Python integrates
+  with DOP853 and this port with tighter RK45 tolerances, so agreement is limited by Python's
+  integration tolerances. Its Monte Carlo is checked statistically against the Fourier prices.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -165,12 +170,12 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   lies on the Feller boundary in a valley that is flat in kappa, where both fits have the same
   objective value to 1e-11.
 
-**`test_stochvolmodels`** holds 41 self-contained checks: the quickstart values, the Heston benchmark
+**`test_stochvolmodels`** holds 42 self-contained checks: the quickstart values, the Heston benchmark
 on the legacy grid and with controlled quadrature, a bit-level match with the Python simulation
 kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
-calibration modes, LSV Monte Carlo against the LSV PDE, and a Hawkes calibration.
+calibration modes, LSV Monte Carlo against the LSV PDE, a Hawkes calibration, and regime-switching Monte Carlo against Fourier.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
@@ -179,7 +184,7 @@ Python.
 * The semi-analytic fixed-point and stiff BDF options of the affine-expansion ODE solver.
 * In prepared-grid queries, a `fourier` argument replaces all preparation premium tolerances;
   Python merges only the keys given.
-* Rough LogSV, regime-switching LogSV, LSV and Dupire fitters, factor HJM rates,
+* Rough LogSV, LSV and Dupire fitters, factor HJM rates,
   TGARCH, basket models,
   estimation and forecasting, products (accumulators, reverse convertibles), plotting, data
   fetching and the paper replication scripts.

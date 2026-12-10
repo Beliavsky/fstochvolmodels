@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,11 +40,12 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(9) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(10) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
-                                              'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt']
+                                              'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt', &
+                                              'test/reference/python_regime.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -63,6 +64,7 @@ program test_python_reference
    call lsv_cases()
    call terminal_cases()
    call hawkes_cases()
+   call regime_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -972,6 +974,69 @@ contains
       call hawkesjd_mc_chain_pricer(small, p, pr, se, nb_path=500, rng=rng)
       call compare('hawkes_mc_chain', [flatten(pr), flatten(se)], 1e-11_dp, 1e-12_dp)
    end subroutine hawkes_cases
+
+   function regime_params(closure) result(p)
+      integer, intent(in) :: closure
+      type(regime_switch_params_t) :: p
+      type(regime_dynamics_t) :: d(2)
+      d(1) = regime_dynamics_t(theta=0.15_dp, kappa1=2.6949_dp, kappa2=10.0107_dp, beta=-1.5082_dp, volvol=0.8503_dp)
+      d(2) = d(1)
+      d(2)%theta = 0.225_dp
+      p = new_regime_switch_params(0.15_dp, d, [regime_transition_t(0.10_dp, -0.25_dp/0.75_dp), &
+                                   regime_transition_t(1.00_dp, 0.15_dp/1.15_dp)], &
+                                   crra_risk_premia_t(utility_power=-0.5_dp, agent_horizon=3.0_dp, closure=closure))
+   end function regime_params
+
+   !> regime-switching LogSV equilibrium, induced state, transforms and chain prices
+   subroutine regime_cases()
+      type(regime_switch_params_t) :: p
+      type(equilibrium_solution_t) :: eq
+      type(risk_neutral_state_t) :: st
+      type(option_chain_t) :: chain
+      type(state_conditional_chain_t) :: res
+      type(vec_t), allocatable :: g(:), sp(:)
+      complex(dp), allocatable :: phi(:), lm(:, :)
+      real(dp), allocatable :: v(:)
+      real(dp) :: hz(4), sig(3)
+      character(len=4), parameter :: tags(2) = [character(len=4) :: 'lin', 'quad']
+      integer :: k, r, i
+      hz = [0.0_dp, 0.37_dp, 1.5_dp, 3.0_dp]
+      sig = [0.08_dp, 0.15_dp, 0.3_dp]
+      do k = 1, 2
+         p = regime_params(k)
+         eq = solve_regime_switch_equilibrium(p)
+         v = [real(dp) ::]
+         do i = 1, 4
+            v = [v, c_order(transpose(eq%coefficients(hz(i))))]
+         end do
+         call compare('regime_eq_'//trim(tags(k)), v, 1e-8_dp, 1e-11_dp)
+         v = [real(dp) ::]
+         do r = 1, 2
+            st = evaluate_risk_neutral_state(p, eq, 2.2_dp, sig, r)
+            v = [v, st%volatility_drift, st%transition_intensity, st%mean_log_jump, st%arithmetic_jump_mean, &
+                 st%volatility_loading, st%log_timing_ratio]
+         end do
+         call compare('regime_state_'//trim(tags(k)), v, 1e-8_dp, 1e-11_dp)
+      end do
+      p = regime_params(CLOSURE_LOG_LINEAR)
+      eq = solve_regime_switch_equilibrium(p)
+      phi = get_phi_grid(.true., 9, 0.15_dp*sqrt(0.25_dp))
+      lm = compute_regime_switch_log_mgf_grid(p, 0.25_dp, phi, eq, expansion_order=EXPANSION_FIRST)
+      call compare('regime_mgf_first', [c_order(real(lm, dp)), c_order(aimag(lm))], 1e-6_dp, 1e-8_dp)
+      lm = compute_regime_switch_log_mgf_grid(p, 0.25_dp, phi, eq, expansion_order=EXPANSION_SECOND)
+      call compare('regime_mgf_second', [c_order(real(lm, dp)), c_order(aimag(lm))], 1e-6_dp, 1e-8_dp)
+      lm = compute_regime_switch_log_mgf_grid(p, 0.5_dp, phi, eq, risk_premia_scales_t(0.5_dp, 1.2_dp, 0.0_dp, 0.7_dp))
+      call compare('regime_mgf_scaled', [c_order(real(lm, dp)), c_order(aimag(lm))], 1e-6_dp, 1e-8_dp)
+      chain = new_option_chain([1.0_dp/12.0_dp, 0.5_dp], [100.0_dp, 100.5_dp], [vec_t([90.0_dp, 100.0_dp, 108.0_dp]), &
+                               vec_t([75.0_dp, 100.0_dp, 120.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'P ', 'C '])], discfactors=[0.998_dp, 0.985_dp])
+      call regime_switch_logsv_chain_pricer(p, chain, g, sp, eq, max_phi=201)
+      call compare('regime_chain', [flatten(g), flatten(sp)], 1e-6_dp, 1e-6_dp)
+      res%growth_prices = g
+      res%stress_prices = sp
+      call compare('regime_chain_ivs', [flatten(chain%compute_model_ivols_from_chain_data(g)), &
+                   flatten(chain%compute_model_ivols_from_chain_data(sp))], 1e-6_dp, 1e-7_dp)
+   end subroutine regime_cases
 
    subroutine lsv_pde_case(key, pricer, m, chain)
       character(len=*), intent(in) :: key

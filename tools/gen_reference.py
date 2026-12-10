@@ -14,6 +14,7 @@ SECTION is one of
                 parametric local-volatility formulas
     terminal    one-maturity terminal laws: Student-t (prices, drift, calibration) and inverse-gamma/normal
     hawkes      Hawkes jump-diffusion: Fourier prices with and without the risk kernel, seeded Monte Carlo
+    regime      regime-switching LogSV: equilibrium, risk-neutral state, transforms, chain prices
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -738,11 +739,66 @@ def section_hawkes():
     put("hawkes_mc_chain", np.r_[flat(pr), flat(se)])
 
 
+def section_regime():
+    import time
+    from stochvolmodels.models.regime_logsv.params import (
+        RegimeSwitchLogSvParams, RegimeLogSvDynamics, RegimeTransition, CrraRiskPremia, EquilibriumClosure,
+        RegimeRiskPremiaScales)
+    from stochvolmodels.models.regime_logsv.equilibrium import (
+        solve_regime_switch_equilibrium, evaluate_risk_neutral_state)
+    from stochvolmodels.pricers.regime_switch_logsv_pricer import (
+        compute_regime_switch_log_mgf_grid, regime_switch_logsv_chain_pricer, RegimeSwitchLogSVPricer)
+    from stochvolmodels.models.logsv.affine_expansion import ExpansionOrder
+    import stochvolmodels.utils.mgf_pricer as mgfp
+
+    def params_for(closure, utility_power=-0.5, horizon=3.0):
+        common = dict(kappa1=2.6949, kappa2=10.0107, beta=-1.5082, volvol=0.8503)
+        return RegimeSwitchLogSvParams(
+            sigma0=0.15,
+            regimes=(RegimeLogSvDynamics(theta=0.15, **common), RegimeLogSvDynamics(theta=0.225, **common)),
+            transitions=(RegimeTransition(intensity=0.10, mean_log_jump=-0.25 / 0.75),
+                         RegimeTransition(intensity=1.00, mean_log_jump=0.15 / 1.15)),
+            risk_premia=CrraRiskPremia(utility_power=utility_power, agent_horizon=horizon, closure=closure))
+
+    for tag, closure in (("lin", EquilibriumClosure.LOG_LINEAR), ("quad", EquilibriumClosure.LOG_QUADRATIC)):
+        prm = params_for(closure)
+        eq = solve_regime_switch_equilibrium(prm)
+        put(f"regime_eq_{tag}", np.concatenate([eq.coefficients(h).ravel() for h in (0.0, 0.37, 1.5, 3.0)]))
+        sig = np.array([0.08, 0.15, 0.3])
+        vals = []
+        for r in (0, 1):
+            st = evaluate_risk_neutral_state(prm, eq, 2.2, sig, r)
+            vals.extend(np.r_[st.volatility_drift, st.transition_intensity, st.mean_log_jump,
+                              st.arithmetic_jump_mean, st.volatility_loading, st.log_timing_ratio])
+        put(f"regime_state_{tag}", vals)
+    prm = params_for(EquilibriumClosure.LOG_LINEAR)
+    eq = solve_regime_switch_equilibrium(prm)
+    phi = mgfp.get_phi_grid(is_spot_measure=True, max_phi=9, vol_scaler=0.15 * np.sqrt(0.25))
+    for order in (ExpansionOrder.FIRST, ExpansionOrder.SECOND):
+        lm = compute_regime_switch_log_mgf_grid(prm, 0.25, phi, equilibrium=eq, expansion_order=order)
+        put(f"regime_mgf_{order.name.lower()}", np.r_[lm.real.ravel(), lm.imag.ravel()])
+    sc = RegimeRiskPremiaScales(equity_brownian=0.5, orthogonal_brownian=1.2, timing=0.0, tail=0.7)
+    lm = compute_regime_switch_log_mgf_grid(prm, 0.5, phi, equilibrium=eq, scales=sc)
+    put("regime_mgf_scaled", np.r_[lm.real.ravel(), lm.imag.ravel()])
+    chain = OptionChain(ttms=np.array([1.0 / 12.0, 0.5]), forwards=np.array([100.0, 100.5]),
+                        discfactors=np.array([0.998, 0.985]),
+                        strikes_ttms=(np.array([90.0, 100.0, 108.0]), np.array([75.0, 100.0, 120.0])),
+                        optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "P", "C"])),
+                        ids=np.array(["1m", "6m"]))
+    t0 = time.time()
+    g, st_ = regime_switch_logsv_chain_pricer(prm, chain.ttms, chain.forwards, chain.discfactors, chain.strikes_ttms,
+                                              chain.optiontypes_ttms, equilibrium=eq, max_phi=201)
+    print("regime chain time", time.time() - t0)
+    put("regime_chain", np.r_[flat(g), flat(st_)])
+    res = RegimeSwitchLogSVPricer().compute_state_conditional_prices_with_vols(chain, prm, max_phi=201)
+    put("regime_chain_ivs", np.r_[flat(res.growth_implied_vols), flat(res.stress_implied_vols)])
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
         {"core": section_core, "controlled": section_controlled, "calib": section_calib,
          "prepared": section_prepared, "pde": section_pde, "jumps": section_jumps,
          "lsv": section_lsv, "terminal": section_terminal,
-         "hawkes": section_hawkes}[section]()
+         "hawkes": section_hawkes, "regime": section_regime}[section]()
     print(f"wrote section {section} to {path}")
