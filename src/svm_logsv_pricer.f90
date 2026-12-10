@@ -289,7 +289,8 @@ contains
    !> Without a backbone coefficients are carried forward from the previous maturity;
    !> with loading changes each expiry is marched backward through them.
    subroutine logsv_chain_log_mgfs(params, ttms, phi_grid, psi_grid, theta_grid, log_mgfs, expansion_order, &
-                                   is_spot_measure, historical_backbone_order, ok, coefficients)
+                                   is_spot_measure, historical_backbone_order, ok, coefficients, is_stiff_solver, &
+                                   is_analytic)
       type(logsv_params_t), intent(in) :: params
       real(dp), intent(in) :: ttms(:)
       complex(dp), intent(in) :: phi_grid(:), psi_grid(:), theta_grid(:)
@@ -297,6 +298,7 @@ contains
       integer, intent(in), optional :: expansion_order
       logical, intent(in), optional :: is_spot_measure, historical_backbone_order
       logical, intent(out) :: ok
+      logical, intent(in), optional :: is_stiff_solver, is_analytic   !< BDF solver; semi-analytic path
       !> expansion coefficients A(T) per node, term and expiry (_chain_transforms with return_coefficients)
       complex(dp), allocatable, intent(out), optional :: coefficients(:, :, :)
       real(dp), allocatable :: ends(:), etas(:)
@@ -341,7 +343,8 @@ contains
          complex(dp), allocatable :: a1(:, :)
          call compute_logsv_a_mgf_grid(ttm, phi_grid, psi_grid, theta_grid, params%sigma0, params%theta, &
                                        params%kappa1, params%kappa2, params%beta, params%volvol, a1, vals, &
-                                       expansion_order=eo, a_t0=a, is_spot_measure=spot, vol_backbone_eta=eta_, ok=ok_)
+                                       expansion_order=eo, a_t0=a, is_spot_measure=spot, vol_backbone_eta=eta_, ok=ok_, &
+                                       is_stiff_solver=is_stiff_solver, is_analytic=is_analytic)
          call move_alloc(a1, a)
       end subroutine solve
       subroutine backward_transform(maturity, vals, ok_)
@@ -370,7 +373,8 @@ contains
    !> Fourier prices of the chain: one array of discounted premiums per maturity.
    !> vol_scaler fixes the cutoff 5.6/vol_scaler and max_phi the number of nodes.
    function logsv_chain_pricer(params, chain, is_spot_measure, expansion_order, variable_type, vol_scaler, &
-                               max_phi, historical_backbone_order, ok, fourier) result(prices)
+                               max_phi, historical_backbone_order, ok, fourier, is_stiff_solver, is_analytic) &
+      result(prices)
       type(logsv_params_t), intent(in) :: params
       type(option_chain_t), intent(in) :: chain
       logical, intent(in), optional :: is_spot_measure, historical_backbone_order
@@ -378,6 +382,7 @@ contains
       real(dp), intent(in), optional :: vol_scaler
       logical, intent(out), optional :: ok
       type(fourier_settings_t), intent(in), optional :: fourier   !< controlled quadrature (Python fourier={})
+      logical, intent(in), optional :: is_stiff_solver, is_analytic   !< BDF solver; semi-analytic path (legacy grid)
       type(vec_t), allocatable :: prices(:)
       complex(dp), allocatable :: phi(:), psi(:), theta(:), log_mgfs(:, :)
       real(dp) :: vs
@@ -408,7 +413,7 @@ contains
       if (nphi < 2) error stop 'max_phi must be an integer of at least two'
       call get_transform_var_grid(vt, spot, nphi, vs, phi_grid=phi, psi_grid=psi, theta_grid=theta)
       call logsv_chain_log_mgfs(params, chain%ttms, phi, psi, theta, log_mgfs, expansion_order, spot, &
-                                historical_backbone_order, ok_)
+                                historical_backbone_order, ok_, is_stiff_solver=is_stiff_solver, is_analytic=is_analytic)
       allocate (prices(chain%n_slices()))
       do i = 1, chain%n_slices()
          select case (vt)

@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,13 +40,13 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(12) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(13) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
                                               'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt', &
                                               'test/reference/python_regime.txt', 'test/reference/python_discrete.txt', &
-                                              'test/reference/python_products.txt']
+                                              'test/reference/python_products.txt', 'test/reference/python_solvers.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -68,6 +68,7 @@ program test_python_reference
    call regime_cases()
    call discrete_cases()
    call products_cases()
+   call solver_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -1266,6 +1267,37 @@ contains
       call compare('brc_fixed', [bv%value, bv%redemption_pv, bv%coupon_pv, bv%expected_loss, bv%hit_probability], &
                    1e-14_dp, 1e-15_dp)
    end subroutine products_cases
+
+   !> LogSV affine expansion with the stiff BDF solver and the semi-analytic fixed point
+   subroutine solver_cases()
+      type(logsv_params_t) :: p
+      complex(dp), allocatable :: phi(:), z(:), a1(:, :), lm(:)
+      character(len=4), parameter :: names(2) = [character(len=4) :: 'base', 'btc']
+      character(len=8), parameter :: orders(2) = [character(len=8) :: 'first', 'second']
+      logical :: ok
+      integer :: k, o
+      phi = get_phi_grid(.true., 41, 0.1_dp)
+      allocate (z(size(phi)))
+      z = (0.0_dp, 0.0_dp)
+      do k = 1, 2
+         p = logsv_sets(trim(names(k)))
+         do o = 1, 2
+            call compute_logsv_a_mgf_grid(0.7_dp, phi, z, z, p%sigma0, p%theta, p%kappa1, p%kappa2, p%beta, p%volvol, &
+                                          a1, lm, expansion_order=o, is_stiff_solver=.true., ok=ok)
+            call compare('solver_bdf_'//trim(names(k))//'_'//trim(orders(o)), [real(lm, dp), aimag(lm)], 1e-9_dp, 1e-11_dp)
+            if (k == 1) then
+               call compute_logsv_a_mgf_grid(0.7_dp, phi, z, z, p%sigma0, p%theta, p%kappa1, p%kappa2, p%beta, &
+                                             p%volvol, a1, lm, expansion_order=o, is_analytic=.true., ok=ok)
+               call compare('solver_analytic_'//trim(names(k))//'_'//trim(orders(o)), [real(lm, dp), aimag(lm)], &
+                            1e-10_dp, 1e-12_dp)
+            end if
+         end do
+         call compare('solver_chain_bdf_'//trim(names(k)), flatten(logsv_chain_pricer(p, uni, is_stiff_solver=.true.)), &
+                      1e-8_dp, 1e-11_dp)
+         if (k == 1) call compare('solver_chain_analytic_'//trim(names(k)), &
+                                  flatten(logsv_chain_pricer(p, uni, is_analytic=.true.)), 1e-9_dp, 1e-12_dp)
+      end do
+   end subroutine solver_cases
 
    !> Brownian-bridge weights on deterministic inputs (the Python levels use its own
    !> generator, so this checks structure: forced hits and the bound ordering)

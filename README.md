@@ -177,6 +177,8 @@ written by the Python package itself through `tools/gen_reference.py` and compar
 * **Products:** accumulator states, PDE par strikes, marks and survival probabilities agree with
   Python to about 1e-10; Brownian-bridge barrier weights and resolved BRC marks match exactly;
   BRC Monte Carlo marks agree within sampling error.
+* **Affine-expansion solvers:** the stiff BDF option (a port of scipy's BDF with the analytic
+  Jacobian) agrees with Python to about 1e-14 and the semi-analytic fixed-point option to 1e-12.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -189,13 +191,12 @@ on the legacy grid and with controlled quadrature, a bit-level match with the Py
 kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
 calibration modes, LSV Monte Carlo against the LSV PDE, a Hawkes calibration, and regime-switching Monte Carlo against Fourier.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
 ## Not translated
 
-* The semi-analytic fixed-point and stiff BDF options of the affine-expansion ODE solver.
 * Rough LogSV, LSV and Dupire fitters, factor HJM rates,
   estimation and forecasting, plotting, data
   fetching and the paper replication scripts.

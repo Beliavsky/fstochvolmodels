@@ -10,15 +10,20 @@
 !> p = 1 is the money-market (spot) measure and p = -1 the inverse measure.
 !>
 !> Translates stochvolmodels/models/logsv/affine_expansion.py. The numerical path
-!> (solve_ivp RK45) is reproduced by svm_ode; the semi-analytic fixed-point path and
-!> the stiff BDF option of the Python code are not translated.
+!> (solve_ivp RK45, or BDF with the analytic Jacobian when is_stiff_solver) is reproduced by
+!> svm_ode. The semi-analytic path (is_analytic, solve_analytic_ode_for_a) steps on 260 days
+!> a year with the exact flow of the linear part and 10 fixed-point iterations of the
+!> quadratic part. Python forms the linear step from an eigendecomposition of L whose first
+!> eigenvalue (always the zero eigenvalue of the decoupled A^(0) row) has its integral term
+!> zeroed; with L = [0 r; 0 B] this is exp(L dt) and [0 r B^-2 (e^(B dt) - I); 0 B^-1 (e^(B dt) - I)],
+!> computed here from the matrix exponential of B dt.
 !>
 !> Reference: A. Sepp and P. Rakhmonov (2024), Log-normal Stochastic Volatility Model with
 !> Quadratic Drift, International Journal of Theoretical and Applied Finance 26(8), 2450003.
 !> Original Python code Copyright (c) 2024 Artur Sepp, MIT License.
 module svm_logsv_affine
    use svm_kinds, only: dp, VAR_LOG_RETURN, VAR_Q_VAR, VAR_SIGMA
-   use svm_ode, only: ode_system_t, solve_rk45
+   use svm_ode, only: ode_system_t, solve_rk45, solve_bdf
    implicit none
    private
 
@@ -32,10 +37,12 @@ module svm_logsv_affine
       complex(dp), allocatable :: h(:)         !< H(k)
    contains
       procedure :: rhs => affine_rhs
+      procedure :: jacobian => affine_jacobian
    end type affine_ode_t
 
    public :: get_expansion_n, func_a_ode_quadratic_terms, func_rhs_jac
    public :: solve_ode_for_a, solve_a_ode_grid, get_init_conditions_a, compute_logsv_a_mgf_grid
+   public :: solve_analytic_ode_for_a
 
 contains
 
@@ -159,10 +166,18 @@ contains
       jac = jac + sys%l
    end function func_rhs_jac
 
-   !> integrate the coefficient ODEs over [0, ttm] for one (phi, psi) from a_t0;
-   !> stops with an error message if integration fails
+   subroutine affine_jacobian(self, t, y, jac)
+      class(affine_ode_t), intent(inout) :: self
+      real(dp), intent(in) :: t
+      complex(dp), intent(in) :: y(:)
+      complex(dp), intent(out) :: jac(:, :)
+      jac = func_rhs_jac(self, y)
+   end subroutine affine_jacobian
+
+   !> integrate the coefficient ODEs over [0, ttm] for one (phi, psi) from a_t0 by RK45, or
+   !> by BDF with the analytic Jacobian when is_stiff_solver; ok is false if integration fails
    function solve_ode_for_a(ttm, theta, kappa1, kappa2, beta, volvol, phi, psi, is_spot_measure, a_t0, &
-                            expansion_order, vol_backbone_eta, ok) result(a)
+                            expansion_order, vol_backbone_eta, ok, is_stiff_solver) result(a)
       real(dp), intent(in) :: ttm, theta, kappa1, kappa2, beta, volvol
       complex(dp), intent(in) :: phi, psi
       logical, intent(in) :: is_spot_measure
@@ -170,20 +185,146 @@ contains
       integer, intent(in) :: expansion_order
       real(dp), intent(in) :: vol_backbone_eta
       logical, intent(out) :: ok
+      logical, intent(in), optional :: is_stiff_solver
       complex(dp) :: a(size(a_t0))
       type(affine_ode_t) :: sys
+      logical :: stiff
       if (ttm < 0.0_dp) error stop 'ttm must be finite and nonnegative'
+      stiff = .false.
+      if (present(is_stiff_solver)) stiff = is_stiff_solver
       call func_a_ode_quadratic_terms(theta, kappa1, kappa2, beta, volvol, phi, psi, is_spot_measure, &
                                       expansion_order, vol_backbone_eta, sys%m, sys%l, sys%h)
       sys%n = get_expansion_n(expansion_order)
       if (size(a_t0) /= sys%n) error stop 'a_t0 must contain one coefficient per expansion term'
       a = a_t0
-      call solve_rk45(sys, 0.0_dp, ttm, a, ok)
+      if (stiff) then
+         call solve_bdf(sys, 0.0_dp, ttm, a, ok)
+      else
+         call solve_rk45(sys, 0.0_dp, ttm, a, ok)
+      end if
    end function solve_ode_for_a
+
+   !> complex matrix exponential by scaling, Taylor series and squaring
+   function expm_c(a) result(e)
+      complex(dp), intent(in) :: a(:, :)
+      complex(dp) :: e(size(a, 1), size(a, 1)), term(size(a, 1), size(a, 1)), x(size(a, 1), size(a, 1))
+      real(dp) :: nrm
+      integer :: s, k, i, n
+      n = size(a, 1)
+      nrm = maxval(sum(abs(a), dim=2))
+      s = 0
+      if (nrm > 0.5_dp) s = ceiling(log(nrm/0.5_dp)/log(2.0_dp))
+      x = a/2.0_dp**s
+      e = (0.0_dp, 0.0_dp)
+      term = (0.0_dp, 0.0_dp)
+      do i = 1, n
+         e(i, i) = 1.0_dp
+         term(i, i) = 1.0_dp
+      end do
+      do k = 1, 30
+         term = matmul(term, x)/real(k, dp)
+         e = e + term
+         if (maxval(abs(term)) <= epsilon(1.0_dp)*maxval(abs(e))*1e-2_dp) exit
+      end do
+      do k = 1, s
+         e = matmul(e, e)
+      end do
+   end function expm_c
+
+   !> inverse of a small complex matrix by Gauss-Jordan elimination with partial pivoting
+   function inverse_c(a) result(b)
+      complex(dp), intent(in) :: a(:, :)
+      complex(dp) :: b(size(a, 1), size(a, 1)), m(size(a, 1), 2*size(a, 1)), row(2*size(a, 1)), f
+      integer :: n, k, p, i
+      n = size(a, 1)
+      m = (0.0_dp, 0.0_dp)
+      m(:, 1:n) = a
+      do i = 1, n
+         m(i, n + i) = 1.0_dp
+      end do
+      do k = 1, n
+         p = k - 1 + maxloc(abs(m(k:n, k)), 1)
+         if (p /= k) then
+            row = m(k, :); m(k, :) = m(p, :); m(p, :) = row
+         end if
+         if (m(k, k) == (0.0_dp, 0.0_dp)) error stop 'inverse_c: singular matrix'
+         m(k, :) = m(k, :)/m(k, k)
+         do i = 1, n
+            if (i == k) cycle
+            f = m(i, k)
+            m(i, :) = m(i, :) - f*m(k, :)
+         end do
+      end do
+      b = m(:, n + 1:)
+   end function inverse_c
+
+   !> semi-analytic coefficients for one (phi, psi): daily steps (year_days a year) with the
+   !> exact linear flow and 10 fixed-point iterations of the quadratic part (flat backbone)
+   function solve_analytic_ode_for_a(ttm, theta, kappa1, kappa2, beta, volvol, phi, psi, is_spot_measure, a_t0, &
+                                     expansion_order, year_days) result(a)
+      real(dp), intent(in) :: ttm, theta, kappa1, kappa2, beta, volvol
+      complex(dp), intent(in) :: phi, psi
+      logical, intent(in) :: is_spot_measure
+      complex(dp), intent(in) :: a_t0(:)
+      integer, intent(in) :: expansion_order
+      integer, intent(in), optional :: year_days
+      complex(dp) :: a(size(a_t0))
+      complex(dp), allocatable :: m(:, :, :), l(:, :), h(:)
+      complex(dp), allocatable :: v_lambda(:, :), m_rhs(:, :), eb(:, :), binv(:, :), r(:, :), g(:, :)
+      complex(dp) :: quadratic(size(a_t0)), a_fp(size(a_t0)), rhs(size(a_t0)), mh(size(a_t0))
+      real(dp) :: dt
+      integer :: n, nb_steps, step, it, k, yd
+      yd = 260
+      if (present(year_days)) yd = year_days
+      call func_a_ode_quadratic_terms(theta, kappa1, kappa2, beta, volvol, phi, psi, is_spot_measure, &
+                                      expansion_order, 1.0_dp, m, l, h)
+      n = size(h)
+      if (size(a_t0) /= n) error stop 'a_t0 must contain one coefficient per expansion term'
+      nb_steps = ceiling(real(yd, dp)*ttm)
+      a = a_t0
+      if (nb_steps == 0) return
+      dt = ttm/real(nb_steps, dp)
+      ! L = [0 r; 0 B]: linear flow and its integral without the zero-eigenvalue component
+      eb = expm_c(l(2:n, 2:n)*dt)
+      binv = inverse_c(l(2:n, 2:n))
+      g = matmul(binv, eb - identity(n - 1))       ! B^-1 (e^(B dt) - I)
+      r = l(1:1, 2:n)
+      allocate (v_lambda(n, n), m_rhs(n, n))
+      v_lambda = (0.0_dp, 0.0_dp)
+      v_lambda(1, 1) = 1.0_dp
+      v_lambda(1, 2:n) = reshape(matmul(r, g), [n - 1])
+      v_lambda(2:n, 2:n) = eb
+      m_rhs = (0.0_dp, 0.0_dp)
+      m_rhs(1, 2:n) = reshape(matmul(matmul(r, binv), g), [n - 1])
+      m_rhs(2:n, 2:n) = g
+      mh = matmul(m_rhs, h)
+      do step = 1, nb_steps
+         a_fp = a
+         do it = 1, 10
+            do k = 1, n
+               quadratic(k) = sum(a_fp*matmul(m(k, :, :), a_fp))
+            end do
+            rhs = mh + quadratic*dt
+            rhs(1) = (h(1) + quadratic(1))*dt
+            a_fp = matmul(v_lambda, a) + rhs
+         end do
+         a = a_fp
+      end do
+   contains
+      function identity(k) result(i_)
+         integer, intent(in) :: k
+         complex(dp) :: i_(k, k)
+         integer :: j
+         i_ = (0.0_dp, 0.0_dp)
+         do j = 1, k
+            i_(j, j) = 1.0_dp
+         end do
+      end function identity
+   end function solve_analytic_ode_for_a
 
    !> solve_ode_for_a across the transform grid; a_t0(i, :) is the initial state at node i
    subroutine solve_a_ode_grid(phi_grid, psi_grid, ttm, theta, kappa1, kappa2, beta, volvol, is_spot_measure, &
-                               a_t0, expansion_order, vol_backbone_eta, a_t1, ok)
+                               a_t0, expansion_order, vol_backbone_eta, a_t1, ok, is_stiff_solver, is_analytic)
       complex(dp), intent(in) :: phi_grid(:), psi_grid(:)
       real(dp), intent(in) :: ttm, theta, kappa1, kappa2, beta, volvol
       logical, intent(in) :: is_spot_measure
@@ -192,14 +333,25 @@ contains
       real(dp), intent(in) :: vol_backbone_eta
       complex(dp), intent(out) :: a_t1(:, :)
       logical, intent(out) :: ok
+      logical, intent(in), optional :: is_stiff_solver, is_analytic
       integer :: i
-      logical :: ok_i
+      logical :: ok_i, stiff, analytic
+      stiff = .false.; analytic = .false.
+      if (present(is_stiff_solver)) stiff = is_stiff_solver
+      if (present(is_analytic)) analytic = is_analytic
+      if (analytic .and. vol_backbone_eta /= 1.0_dp) error stop 'The LogSV semi-analytic path requires vol_backbone_eta=1'
       ok = .true.
       ! nodes are independent; build with -fopenmp to integrate them in parallel
       !$omp parallel do private(ok_i) reduction(.and.:ok) schedule(dynamic, 16)
       do i = 1, size(phi_grid)
-         a_t1(i, :) = solve_ode_for_a(ttm, theta, kappa1, kappa2, beta, volvol, phi_grid(i), psi_grid(i), &
-                                      is_spot_measure, a_t0(i, :), expansion_order, vol_backbone_eta, ok_i)
+         if (analytic) then
+            a_t1(i, :) = solve_analytic_ode_for_a(ttm, theta, kappa1, kappa2, beta, volvol, phi_grid(i), psi_grid(i), &
+                                                  is_spot_measure, a_t0(i, :), expansion_order)
+            ok_i = .true.
+         else
+            a_t1(i, :) = solve_ode_for_a(ttm, theta, kappa1, kappa2, beta, volvol, phi_grid(i), psi_grid(i), &
+                                         is_spot_measure, a_t0(i, :), expansion_order, vol_backbone_eta, ok_i, stiff)
+         end if
          ok = ok .and. ok_i
       end do
       !$omp end parallel do
@@ -229,7 +381,7 @@ contains
    !> coefficients A(ttm) on the grid and log E^[m](ttm, Y) = sum_k A^(k) Y^k, Y = sigma0 - theta
    subroutine compute_logsv_a_mgf_grid(ttm, phi_grid, psi_grid, theta_grid, sigma0, theta, kappa1, kappa2, &
                                        beta, volvol, a_t1, log_mgf, variable_type, expansion_order, a_t0, &
-                                       is_spot_measure, vol_backbone_eta, ok)
+                                       is_spot_measure, vol_backbone_eta, ok, is_stiff_solver, is_analytic)
       real(dp), intent(in) :: ttm
       complex(dp), intent(in) :: phi_grid(:), psi_grid(:), theta_grid(:)
       real(dp), intent(in) :: sigma0, theta, kappa1, kappa2, beta, volvol
@@ -239,6 +391,7 @@ contains
       logical, intent(in), optional :: is_spot_measure
       real(dp), intent(in), optional :: vol_backbone_eta
       logical, intent(out), optional :: ok
+      logical, intent(in), optional :: is_stiff_solver, is_analytic   !< BDF solver; semi-analytic path
       integer :: vt, eo, n, i, k
       logical :: spot, ok_
       real(dp) :: eta, y
@@ -258,7 +411,7 @@ contains
       end if
       allocate (a_t1(size(a0, 1), n), log_mgf(size(a0, 1)))
       call solve_a_ode_grid(phi_grid, psi_grid, ttm, theta, kappa1, kappa2, beta, volvol, spot, a0, eo, eta, &
-                            a_t1, ok_)
+                            a_t1, ok_, is_stiff_solver, is_analytic)
       y = sigma0 - theta
       do k = 1, n
          basis(k) = cmplx(y**(k - 1), 0.0_dp, dp)

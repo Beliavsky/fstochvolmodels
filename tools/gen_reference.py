@@ -17,6 +17,7 @@ SECTION is one of
     regime      regime-switching LogSV: equilibrium, risk-neutral state, transforms, chain prices
     discrete    TGARCH recursion and correlated local-vol basket: exact parts and Monte Carlo moments
     products    payoffs, accumulator state and PDE quotes, barrier monitoring, BRC marks
+    solvers     LogSV affine expansion with the stiff BDF solver and the semi-analytic fixed point
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -948,6 +949,26 @@ def section_products():
     put("brc_fixed", [fx.value, fx.redemption_pv, fx.coupon_pv, fx.expected_loss, fx.hit_probability])
 
 
+def section_solvers():
+    from stochvolmodels.models.logsv.affine_expansion import compute_logsv_a_mgf_grid
+    import stochvolmodels.utils.mgf_pricer as mgfp
+    phi = mgfp.get_phi_grid(is_spot_measure=True, max_phi=41, vol_scaler=0.1)
+    z = np.zeros_like(phi)
+    for name in ("base", "btc"):
+        p = LOGSV_SETS[name]
+        for tag, kw in (("bdf", dict(is_stiff_solver=True)), ("analytic", dict(is_analytic=True))):
+            if tag == "analytic" and name == "btc":
+                continue  # the 10 fixed-point iterations diverge for these parameters, in Python too
+            for order in (ExpansionOrder.FIRST, ExpansionOrder.SECOND):
+                a1, lm = compute_logsv_a_mgf_grid(0.7, phi, z, z, p.sigma0, p.theta, p.kappa1, p.kappa2, p.beta,
+                                                  p.volvol, expansion_order=order, **kw)
+                put(f"solver_{tag}_{name}_{order.name.lower()}", np.r_[lm.real, lm.imag])
+        pricer = LogSVPricer()
+        put(f"solver_chain_bdf_{name}", flat(pricer.price_chain(uniform_chain(), p, is_stiff_solver=True)))
+        if name != "btc":
+            put(f"solver_chain_analytic_{name}", flat(pricer.price_chain(uniform_chain(), p, is_analytic=True)))
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
@@ -956,5 +977,6 @@ if __name__ == "__main__":
          "lsv": section_lsv, "terminal": section_terminal,
          "hawkes": section_hawkes, "regime": section_regime,
          "discrete": section_discrete,
-         "products": section_products}[section]()
+         "products": section_products,
+         "solvers": section_solvers}[section]()
     print(f"wrote section {section} to {path}")

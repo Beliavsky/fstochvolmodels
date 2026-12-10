@@ -8,6 +8,13 @@
 !> J. R. Dormand and P. J. Prince (1980), A family of embedded Runge-Kutta formulae,
 !> Journal of Computational and Applied Mathematics 6(1), 19-26.
 !> E. Hairer, S. P. Norsett, G. Wanner, Solving Ordinary Differential Equations I, Sec. II.4.
+!>
+!> solve_bdf is a port of scipy.integrate.solve_ivp(method='BDF') with an analytic Jacobian:
+!> the variable-order (1 to 5) quasi-constant-step NDF method with simplified Newton
+!> iterations, error-based step and order selection and the same initial step, so that its
+!> steps follow scipy's (scipy/integrate/_ivp/bdf.py, BSD-3-Clause). Systems supply the
+!> Jacobian by overriding ode_system_t%jacobian (the default uses forward differences).
+!> L. F. Shampine, M. W. Reichelt (1997), The MATLAB ODE suite, SIAM J. Sci. Comput. 18(1).
 module svm_ode
    use svm_kinds, only: dp
    implicit none
@@ -17,6 +24,7 @@ module svm_ode
    type, abstract, public :: ode_system_t
    contains
       procedure(rhs_iface), deferred :: rhs
+      procedure :: jacobian => default_jacobian
    end type ode_system_t
 
    abstract interface
@@ -56,7 +64,10 @@ module svm_ode
    integer, parameter :: error_estimator_order = 4
    real(dp), parameter :: safety = 0.9_dp, min_factor = 0.2_dp, max_factor = 10.0_dp
 
-   public :: solve_rk45, rk45_a, rk45_b
+   public :: solve_rk45, rk45_a, rk45_b, solve_bdf
+
+   integer, parameter :: BDF_MAX_ORDER = 5, NEWTON_MAXITER = 4
+   real(dp), parameter :: BDF_MIN_FACTOR = 0.2_dp, BDF_MAX_FACTOR = 10.0_dp
 
 contains
 
@@ -191,6 +202,335 @@ contains
       if (present(nfev)) nfev = nf
       if (present(nsteps)) nsteps = ns
    end subroutine solve_rk45
+
+
+   !> forward-difference Jacobian d f_i / d y_j (used when a system does not supply one)
+   subroutine default_jacobian(self, t, y, jac)
+      class(ode_system_t), intent(inout) :: self
+      real(dp), intent(in) :: t
+      complex(dp), intent(in) :: y(:)
+      complex(dp), intent(out) :: jac(:, :)
+      complex(dp) :: f0(size(y)), f1(size(y)), yh(size(y))
+      real(dp) :: h
+      integer :: j
+      call self%rhs(t, y, f0)
+      do j = 1, size(y)
+         h = sqrt(epsilon(1.0_dp))*max(1.0_dp, abs(y(j)))
+         yh = y
+         yh(j) = yh(j) + h
+         call self%rhs(t, yh, f1)
+         jac(:, j) = (f1 - f0)/h
+      end do
+   end subroutine default_jacobian
+
+   !> LU factors with partial pivoting on |re| + |im| (LAPACK zgetrf)
+   subroutine lu_factor_c(a, piv)
+      complex(dp), intent(inout) :: a(:, :)
+      integer, intent(out) :: piv(:)
+      complex(dp) :: tmp(size(a, 2))
+      integer :: n, k, p, i
+      n = size(a, 1)
+      do k = 1, n
+         p = k - 1 + maxloc(abs(real(a(k:n, k), dp)) + abs(aimag(a(k:n, k))), 1)
+         piv(k) = p
+         if (p /= k) then
+            tmp = a(k, :)
+            a(k, :) = a(p, :)
+            a(p, :) = tmp
+         end if
+         if (a(k, k) /= (0.0_dp, 0.0_dp)) then
+            do i = k + 1, n
+               a(i, k) = a(i, k)/a(k, k)
+               a(i, k + 1:n) = a(i, k + 1:n) - a(i, k)*a(k, k + 1:n)
+            end do
+         end if
+      end do
+   end subroutine lu_factor_c
+
+   function lu_solve_c(a, piv, b) result(x)
+      complex(dp), intent(in) :: a(:, :), b(:)
+      integer, intent(in) :: piv(:)
+      complex(dp) :: x(size(b)), t
+      integer :: n, k
+      n = size(b)
+      x = b
+      do k = 1, n
+         if (piv(k) /= k) then
+            t = x(k); x(k) = x(piv(k)); x(piv(k)) = t
+         end if
+      end do
+      do k = 2, n
+         x(k) = x(k) - sum(a(k, 1:k - 1)*x(1:k - 1))
+      end do
+      do k = n, 1, -1
+         x(k) = (x(k) - sum(a(k, k + 1:n)*x(k + 1:n)))/a(k, k)
+      end do
+   end function lu_solve_c
+
+   !> matrix R of compute_R (order + 1 square) for changing the difference array
+   function compute_r(order, factor) result(r)
+      integer, intent(in) :: order
+      real(dp), intent(in) :: factor
+      real(dp) :: r(0:order, 0:order)
+      real(dp) :: m(0:order, 0:order)
+      integer :: i, j
+      m = 0.0_dp
+      do i = 1, order
+         do j = 1, order
+            m(i, j) = (i - 1 - factor*j)/real(i, dp)
+         end do
+      end do
+      m(0, :) = 1.0_dp
+      r(0, :) = m(0, :)
+      do i = 1, order
+         r(i, :) = r(i - 1, :)*m(i, :)
+      end do
+   end function compute_r
+
+   !> rescale the differences D(0:order, :) after a step-size change by factor
+   subroutine change_d(d, order, factor)
+      complex(dp), intent(inout) :: d(0:, :)
+      integer, intent(in) :: order
+      real(dp), intent(in) :: factor
+      real(dp) :: ru(0:order, 0:order)
+      ru = matmul(compute_r(order, factor), compute_r(order, 1.0_dp))
+      d(0:order, :) = matmul(transpose(cmplx(ru, 0.0_dp, dp)), d(0:order, :))
+   end subroutine change_d
+
+   !> initial step of scipy's select_initial_step for an error estimator of the given order
+   real(dp) function initial_step(sys, t0, y0, t_bound, f0, direction, order, rtol, atol) result(h)
+      class(ode_system_t), intent(inout) :: sys
+      real(dp), intent(in) :: t0, t_bound, direction, rtol, atol
+      complex(dp), intent(in) :: y0(:), f0(:)
+      integer, intent(in) :: order
+      real(dp) :: scale(size(y0)), d0, d1, d2, h0, h1, interval
+      complex(dp) :: y1(size(y0)), f1(size(y0))
+      interval = abs(t_bound - t0)
+      if (interval == 0.0_dp) then
+         h = 0.0_dp
+         return
+      end if
+      scale = atol + abs(y0)*rtol
+      d0 = rms_norm(y0/scale)
+      d1 = rms_norm(f0/scale)
+      if (d0 < 1e-5_dp .or. d1 < 1e-5_dp) then
+         h0 = 1e-6_dp
+      else
+         h0 = 0.01_dp*d0/d1
+      end if
+      h0 = min(h0, interval)
+      y1 = y0 + h0*direction*f0
+      call sys%rhs(t0 + h0*direction, y1, f1)
+      d2 = rms_norm((f1 - f0)/scale)/h0
+      if (d1 <= 1e-15_dp .and. d2 <= 1e-15_dp) then
+         h1 = max(1e-6_dp, h0*1e-3_dp)
+      else
+         h1 = (0.01_dp/max(d1, d2))**(1.0_dp/(order + 1))
+      end if
+      h = min(100.0_dp*h0, h1, interval)
+   end function initial_step
+
+   !> integrate y' = f(t, y) from t0 to t1 by scipy's BDF method (defaults rtol 1e-3, atol 1e-6);
+   !> success is false if the step size underflows or the solution becomes non-finite
+   subroutine solve_bdf(sys, t0, t1, y, success, rtol, atol, nsteps)
+      class(ode_system_t), intent(inout) :: sys
+      real(dp), intent(in) :: t0, t1
+      complex(dp), intent(inout) :: y(:)
+      logical, intent(out) :: success
+      real(dp), intent(in), optional :: rtol, atol
+      integer, intent(out), optional :: nsteps
+      real(dp), parameter :: kappa(0:5) = [0.0_dp, -0.1850_dp, -1.0_dp/9.0_dp, -0.0823_dp, -0.0415_dp, 0.0_dp]
+      real(dp) :: gamma_(0:5), alpha(0:5), error_const(0:5), rt, at, direction, t, h_abs, h, t_new, newton_tol
+      real(dp) :: min_step, c, safety_, error_norm, factor, error_m_norm, error_p_norm, factors(3), en(3)
+      real(dp) :: scale(size(y))
+      complex(dp) :: f(size(y)), y_predict(size(y)), psi(size(y)), y_new(size(y)), dd(size(y))
+      complex(dp) :: jac(size(y), size(y)), lu(size(y), size(y))
+      complex(dp), allocatable :: d(:, :)
+      integer :: piv(size(y)), n, order, n_equal_steps, n_iter, i, k, ns, delta_order
+      logical :: have_lu, converged, current_jac, accepted
+      n = size(y)
+      rt = 1.0e-3_dp; at = 1.0e-6_dp
+      if (present(rtol)) rt = rtol
+      if (present(atol)) at = atol
+      rt = max(rt, 100.0_dp*epsilon(1.0_dp))
+      success = .true.
+      ns = 0
+      if (present(nsteps)) nsteps = 0
+      if (t1 == t0) return
+      direction = sign(1.0_dp, t1 - t0)
+      gamma_(0) = 0.0_dp
+      do k = 1, 5
+         gamma_(k) = gamma_(k - 1) + 1.0_dp/k
+      end do
+      alpha = (1.0_dp - kappa)*gamma_
+      do k = 0, 5
+         error_const(k) = kappa(k)*gamma_(k) + 1.0_dp/(k + 1)
+      end do
+      t = t0
+      call sys%rhs(t, y, f)
+      h_abs = initial_step(sys, t, y, t1, f, direction, 1, rt, at)
+      newton_tol = max(10.0_dp*epsilon(1.0_dp)/rt, min(0.03_dp, sqrt(rt)))
+      call sys%jacobian(t, y, jac)
+      allocate (d(0:BDF_MAX_ORDER + 2, n))
+      d = (0.0_dp, 0.0_dp)
+      d(0, :) = y
+      d(1, :) = f*h_abs*direction
+      order = 1
+      n_equal_steps = 0
+      have_lu = .false.
+      do while (direction*(t - t1) < 0.0_dp)
+         min_step = 10.0_dp*abs(nearest(t, direction) - t)
+         if (h_abs < min_step) then
+            call change_d(d, order, min_step/h_abs)
+            h_abs = min_step
+            n_equal_steps = 0
+         end if
+         current_jac = .false.
+         accepted = .false.
+         do while (.not. accepted)
+            if (h_abs < min_step) then
+               success = .false.
+               return
+            end if
+            h = h_abs*direction
+            t_new = t + h
+            if (direction*(t_new - t1) > 0.0_dp) then
+               t_new = t1
+               call change_d(d, order, abs(t_new - t)/h_abs)
+               n_equal_steps = 0
+               have_lu = .false.
+            end if
+            h = t_new - t
+            h_abs = abs(h)
+            y_predict = sum(d(0:order, :), dim=1)
+            scale = at + rt*abs(y_predict)
+            psi = matmul(gamma_(1:order), d(1:order, :))/alpha(order)
+            converged = .false.
+            c = h/alpha(order)
+            do while (.not. converged)
+               if (.not. have_lu) then
+                  lu = -c*jac
+                  do i = 1, n
+                     lu(i, i) = lu(i, i) + 1.0_dp
+                  end do
+                  call lu_factor_c(lu, piv)
+                  have_lu = .true.
+               end if
+               call newton(t_new, y_predict, c, psi, scale, converged, n_iter, y_new, dd)
+               if (.not. converged) then
+                  if (current_jac) exit
+                  call sys%jacobian(t_new, y_predict, jac)
+                  have_lu = .false.
+                  current_jac = .true.
+               end if
+            end do
+            if (.not. converged) then
+               factor = 0.5_dp
+               h_abs = h_abs*factor
+               call change_d(d, order, factor)
+               n_equal_steps = 0
+               have_lu = .false.
+               cycle
+            end if
+            safety_ = 0.9_dp*(2*NEWTON_MAXITER + 1)/real(2*NEWTON_MAXITER + n_iter, dp)
+            scale = at + rt*abs(y_new)
+            error_norm = rms_norm(error_const(order)*dd/scale)
+            if (error_norm > 1.0_dp) then
+               factor = max(BDF_MIN_FACTOR, safety_*error_norm**(-1.0_dp/(order + 1)))
+               h_abs = h_abs*factor
+               call change_d(d, order, factor)
+               n_equal_steps = 0
+            else
+               accepted = .true.
+            end if
+         end do
+         ns = ns + 1
+         n_equal_steps = n_equal_steps + 1
+         t = t_new
+         y = y_new
+         d(order + 2, :) = dd - d(order + 1, :)
+         d(order + 1, :) = dd
+         do i = order, 0, -1
+            d(i, :) = d(i, :) + d(i + 1, :)
+         end do
+         if (any(y /= y)) then
+            success = .false.
+            return
+         end if
+         if (n_equal_steps < order + 1) cycle
+         if (order > 1) then
+            error_m_norm = rms_norm(error_const(order - 1)*d(order, :)/scale)
+         else
+            error_m_norm = huge(1.0_dp)
+         end if
+         if (order < BDF_MAX_ORDER) then
+            error_p_norm = rms_norm(error_const(order + 1)*d(order + 2, :)/scale)
+         else
+            error_p_norm = huge(1.0_dp)
+         end if
+         en = [error_m_norm, error_norm, error_p_norm]
+         do i = 1, 3
+            if (en(i) == 0.0_dp) then
+               factors(i) = huge(1.0_dp)
+            else if (en(i) == huge(1.0_dp)) then
+               factors(i) = 0.0_dp
+            else
+               factors(i) = en(i)**(-1.0_dp/(order + i - 1))
+            end if
+         end do
+         delta_order = maxloc(factors, 1) - 2
+         order = order + delta_order
+         factor = min(BDF_MAX_FACTOR, safety_*maxval(factors))
+         h_abs = h_abs*factor
+         call change_d(d, order, factor)
+         n_equal_steps = 0
+         have_lu = .false.
+      end do
+      if (present(nsteps)) nsteps = ns
+   contains
+      !> simplified Newton iterations of solve_bdf_system
+      subroutine newton(t_new, y_predict, c, psi, scale, converged, n_iter, yy, dsum)
+         real(dp), intent(in) :: t_new, c, scale(:)
+         complex(dp), intent(in) :: y_predict(:), psi(:)
+         logical, intent(out) :: converged
+         integer, intent(out) :: n_iter
+         complex(dp), intent(out) :: yy(:), dsum(:)
+         complex(dp) :: ff(size(yy)), dy(size(yy))
+         real(dp) :: dy_norm, dy_norm_old, rate
+         logical :: have_old
+         integer :: kk
+         dsum = (0.0_dp, 0.0_dp)
+         yy = y_predict
+         have_old = .false.
+         converged = .false.
+         dy_norm_old = 0.0_dp
+         do kk = 0, NEWTON_MAXITER - 1
+            n_iter = kk + 1
+            call sys%rhs(t_new, yy, ff)
+            if (any(ff /= ff) .or. any(abs(real(ff, dp)) > huge(1.0_dp)) .or. any(abs(aimag(ff)) > huge(1.0_dp))) exit
+            dy = lu_solve_c(lu, piv, c*ff - psi - dsum)
+            dy_norm = rms_norm(dy/scale)
+            if (have_old) then
+               rate = dy_norm/dy_norm_old
+               if (rate >= 1.0_dp .or. rate**(NEWTON_MAXITER - kk)/(1.0_dp - rate)*dy_norm > newton_tol) exit
+            end if
+            yy = yy + dy
+            dsum = dsum + dy
+            if (dy_norm == 0.0_dp) then
+               converged = .true.
+               exit
+            end if
+            if (have_old) then
+               if (rate/(1.0_dp - rate)*dy_norm < newton_tol) then
+                  converged = .true.
+                  exit
+               end if
+            end if
+            dy_norm_old = dy_norm
+            have_old = .true.
+         end do
+      end subroutine newton
+   end subroutine solve_bdf
 
    subroutine grow(th, yh)
       real(dp), allocatable, intent(inout) :: th(:)
