@@ -1,0 +1,112 @@
+# fstochvolmodels
+
+A Fortran translation of the core of [StochVolModels](https://github.com/ArturSepp/StochVolModels)
+by Artur Sepp (MIT License). It covers pricing, simulation and calibration for the
+Karasinski–Sepp log-normal stochastic volatility model with quadratic drift (LogSV), with the
+Heston model as a benchmark. The package builds with the [Fortran Package Manager](https://fpm.fortran-lang.org).
+
+Reference: A. Sepp and P. Rakhmonov (2024), *Log-normal stochastic volatility model with quadratic
+drift*, International Journal of Theoretical and Applied Finance 26(8), 2450003. Equation numbers in
+the source comments refer to that article.
+
+## Build and run
+
+```
+fpm build --profile release
+fpm test  --profile release
+fpm run quickstart --profile release
+fpm run calibrate_btc_logsv --profile release --flag "-fopenmp"           # README fit, fourier={}
+fpm run calibrate_btc_logsv --profile release --flag "-fopenmp" -- legacy # uniform-grid objective
+fpm run logsv_vs_heston_btc --profile release --flag "-fopenmp"
+fpm run logsv_densities --profile release --flag "-fopenmp"
+```
+
+`-fopenmp` is optional. It parallelises the affine-expansion ODEs and the calibration Jacobian over
+the Fourier nodes. On 4 cores the README Bitcoin fit takes 12 s with controlled quadrature and
+analytic gradients, and 7 s with the legacy grid.
+
+```fortran
+use stochvolmodels
+type(logsv_params_t) :: params
+type(option_chain_t) :: chain
+type(fourier_settings_t) :: fourier          ! defaults: price_atol = 1e-6, as Python fourier={}
+type(vec_t), allocatable :: prices(:), ivols(:)
+params = logsv_params(sigma0=1.0_dp, theta=1.0_dp, kappa1=5.0_dp, kappa2=5.0_dp, beta=0.2_dp, volvol=2.0_dp)
+chain  = get_uniform_chain([0.25_dp, 0.5_dp], [1.0_dp], [0.8_dp, 0.9_dp, 1.0_dp, 1.1_dp, 1.2_dp])
+prices = logsv_price_chain(chain, params)                   ! legacy uniform grid (Python default)
+prices = logsv_chain_pricer(params, chain, fourier=fourier) ! controlled quadrature
+ivols  = chain%compute_model_ivols_from_chain_data(prices)
+```
+
+Per-maturity arrays (numba `List[np.ndarray]` in Python) are `type(vec_t)` arrays with an
+allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`, `'IC'` and `'IP'`.
+
+## Module map
+
+| Fortran module | Python source |
+|---|---|
+| `svm_kinds`, `svm_utils` | `utils/funcs.py`, `utils/config.py` |
+| `svm_random` | `numpy.random.RandomState` (MT19937 and the legacy polar Gaussian), bit-identical |
+| `svm_bsm` | the `vanilla-option-pricers` dependency: Black and Bachelier prices, Greeks, implied vols |
+| `svm_option_chain`, `svm_sample_chains` | `data/option_chain.py` (`OptionChain`), `utils/var_swap_pricer.py`, `data/sample_option_chains.py` (BTC chain) |
+| `svm_mgf_pricer` | `utils/mgf_pricer.py` |
+| `svm_fourier_quadrature` | `utils/_fourier_quadrature.py`: controlled Gauss–Kronrod quadrature (`fourier={}`) |
+| `svm_fourier_calibration` | `pricers/_fourier_calibration.py`: stress preflight, fixed-grid fit, validation and restart |
+| `svm_ode` | `scipy.integrate.solve_ivp(method='RK45')`, including scipy's step control and default tolerances |
+| `svm_logsv_params` | `models/logsv/params.py` (classical model, with the optional vol backbone) |
+| `svm_logsv_affine` | `models/logsv/affine_expansion.py` |
+| `svm_logsv_sensitivities` | `models/logsv/_calibration_sensitivities.py`: analytic calibration gradients |
+| `svm_logsv_moments` | `models/logsv/moments.py`, `fitters/logsv_backbone.py` |
+| `svm_logsv_simulation` | `models/logsv/simulation.py`, `LogSvModel.simulate_paths`, `simulate_vol_paths` |
+| `svm_logsv_pricer` | `pricers/logsv_pricer.py` (`LogSVPricer`) |
+| `svm_heston` | `models/heston/*.py` (including the robust `log_mgf_grid`), `pricers/heston_pricer.py` (Euler and QE-M Monte Carlo) |
+| `svm_gmm` | the vanilla pricers of `pricers/gmm_pricer.py` |
+| `svm_mc_payoffs` | `utils/mc_payoffs.py` |
+| `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
+| `stochvolmodels` | umbrella module |
+
+LogSV calibration supports `LOGSV_PARAMS4`, `LOGSV_PARAMS5`, `LOGSV_PARAMS_WITH_VARSWAP_FIT` and, as
+an extension, `LOGSV_PARAMS6`. It covers all five `ConstraintsType` variants and both the analytic
+and the fixed-random Monte Carlo engines. Passing `fourier=` selects the controlled calibration,
+which uses analytic gradients for PARAMS4 and PARAMS5 as Python does. Heston is calibrated under
+the Feller constraint, on either grid.
+
+## Validation
+
+`fpm test` runs two programs.
+
+**`test_python_reference`** rebuilds the cases in `test/reference/python_*.txt`. Those files are
+written by the Python package itself through `tools/gen_reference.py` and compared case by case:
+
+* **Legacy Fourier:** LogSV prices and IVs for four parameter sets, both measures and both
+  expansion orders, on a synthetic and the BTC chain. These match to about 1e-11 in premium, because
+  the RK45 replica reproduces scipy's step sequence. The same agreement holds for options on
+  quadratic variance, the three densities, vol-backbone pricing and Heston prices.
+* **Controlled Fourier:** the adaptive grids are identical to Python's (same panel edges,
+  evaluation and refinement counts), prices agree to about 1e-10, and the calibration Jacobians to
+  about 1e-14.
+* **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
+  machine precision.
+* **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
+  to 3e-14, and the legacy LogSV fit to 2e-6. The Heston fits agree to 5e-4 relative. Their optimum
+  lies on the Feller boundary in a valley that is flat in kappa, where both fits have the same
+  objective value to 1e-11.
+
+**`test_stochvolmodels`** holds 37 self-contained checks: the quickstart values, the Heston benchmark
+on the legacy grid and with controlled quadrature, a bit-level match with the Python simulation
+kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
+calibration modes.
+
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib} OUTPUT`
+with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
+Python.
+
+## Not translated
+
+* Prepared Fourier grids (`prepare_fourier`, `PreparedLogSVGrid`, `_prepared_fourier.py`) for
+  scenario repricing and forward delta and gamma.
+* The semi-analytic fixed-point and stiff BDF options of the affine-expansion ODE solver.
+* Rough LogSV, regime-switching LogSV, LSV and Dupire fitters, the PDE solvers, factor HJM rates,
+  Hawkes jump-diffusion, t-distribution and inverse-gamma pricers, TGARCH, basket models,
+  estimation and forecasting, products (accumulators, reverse convertibles), plotting, data
+  fetching and the paper replication scripts.

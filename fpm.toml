@@ -1,0 +1,19 @@
+name = "fstochvolmodels"
+version = "0.1.0"
+license = "MIT"
+author = "Fortran translation of StochVolModels by Artur Sepp"
+description = "Fortran translation of the core of StochVolModels: LogSV and Heston pricing, simulation and calibration"
+homepage = "https://github.com/ArturSepp/StochVolModels"
+
+[build]
+auto-executables = true
+auto-tests = true
+auto-examples = false
+
+[library]
+source-dir = "src"
+
+[fortran]
+implicit-typing = false
+implicit-external = false
+source-form = "free"

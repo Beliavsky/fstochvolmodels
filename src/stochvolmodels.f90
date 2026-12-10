@@ -1,0 +1,28 @@
+!> fstochvolmodels: Fortran translation of the core of StochVolModels
+!> (https://github.com/ArturSepp/StochVolModels, Copyright (c) 2024 Artur Sepp, MIT License).
+!>
+!> Umbrella module re-exporting the public API.
+module stochvolmodels
+   use svm_kinds
+   use svm_utils
+   use svm_random
+   use svm_bsm
+   use svm_option_chain
+   use svm_sample_chains
+   use svm_mgf_pricer
+   use svm_ode
+   use svm_optimize
+   use svm_mc_payoffs
+   use svm_logsv_params
+   use svm_logsv_affine
+   use svm_logsv_moments
+   use svm_logsv_simulation
+   use svm_logsv_pricer
+   use svm_heston
+   use svm_fourier_quadrature
+   use svm_fourier_calibration
+   use svm_logsv_sensitivities
+   use svm_gmm
+   implicit none
+   public
+end module stochvolmodels
