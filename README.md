@@ -1,5 +1,7 @@
 # fstochvolmodels
 
+[![CI](https://github.com/Beliavsky/fstochvolmodels/actions/workflows/ci.yml/badge.svg)](https://github.com/Beliavsky/fstochvolmodels/actions/workflows/ci.yml)
+
 A Fortran translation of the core of [StochVolModels](https://github.com/ArturSepp/StochVolModels)
 by Artur Sepp (MIT License). It covers pricing, simulation and calibration for the
 Karasinski–Sepp log-normal stochastic volatility model with quadratic drift (LogSV), with the
