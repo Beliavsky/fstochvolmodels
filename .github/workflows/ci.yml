@@ -27,9 +27,38 @@ jobs:
           version: ${{ matrix.version }}
 
       - uses: fortran-lang/setup-fpm@v7
+        if: runner.os != 'macOS'
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          fpm-version: v0.10.1
+          fpm-version: v0.12.0
+
+      # The prebuilt macOS fpm links an Intel Homebrew libgfortran that the
+      # Apple-silicon runners lack, so build fpm from its single-file source.
+      - name: Restore cached fpm (macOS)
+        if: runner.os == 'macOS'
+        id: fpm-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/fpm-bin
+          key: fpm-0.12.0-${{ matrix.os }}-gcc${{ matrix.version }}
+
+      - name: Build fpm from source (macOS)
+        if: runner.os == 'macOS' && steps.fpm-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          FC: ${{ steps.setup-fortran.outputs.fc }}
+        run: |
+          mkdir -p ~/fpm-bin
+          curl -fsSL -o "$RUNNER_TEMP/fpm.F90" \
+            https://github.com/fortran-lang/fpm/releases/download/v0.12.0/fpm-0.12.0.F90
+          "$FC" -O1 -J "$RUNNER_TEMP" "$RUNNER_TEMP/fpm.F90" -o ~/fpm-bin/fpm
+
+      - name: Put fpm on PATH (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          echo "$HOME/fpm-bin" >> "$GITHUB_PATH"
+          "$HOME/fpm-bin/fpm" --version
 
       - name: Tests with runtime checks
         shell: bash
