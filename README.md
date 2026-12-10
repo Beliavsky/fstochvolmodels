@@ -112,6 +112,8 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_pde_1d` | `pde_solvers/{coefficients,boundaries,operators_1d,diagnostics,solver_1d,_prepared_forward}.py`: theta scheme with weighted-adjoint forward densities |
 | `svm_pde_2d` | `pde_solvers/{operators_2d,adi,solver_2d}.py`: Douglas, Craig–Sneyd and Hundsdorfer–Verwer ADI |
 | `svm_pde_jumps` | `pde_solvers/{jumps,exponential_jumps,compound_poisson,poisson}.py`: translations, exponential marks, Poisson splitting |
+| `svm_tdist` | `models/tdist/*.py`, `pricers/tdist/analytics.py`, `pricers/tdist_pricer.py`: floored Student-t law, martingale drift, prices, t-vols, per-slice calibration |
+| `svm_inverse_gamma` | `models/inverse_gamma/terminal.py`, `pricers/inverse_gamma_pricer.py`: inverse-gamma/normal mixture on a generalized Gauss-Laguerre rule |
 | `svm_lsv` | `models/lsv/{model,propagation,simulation}.py`, `pricers/lsv_mc_pricer.py`: leverage surfaces, backbone, fixed log-forward jumps, PDE propagation and Monte Carlo |
 | `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surfaces, parametric formulas and coefficients) |
 | `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
@@ -150,6 +152,9 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   1e-15, as do the parametric local-volatility formulas and prices. The Monte Carlo engine uses
   this package's generator rather than numpy's PCG64, so it is checked statistically against the
   PDE.
+* **Terminal laws:** Student-t densities, drifts, prices and t-vols agree with Python to about
+  1e-14 and its per-slice calibrations to 6e-6; inverse-gamma/normal quadrature rules, martingale
+  shifts and prices to about 1e-11.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -162,7 +167,7 @@ on the legacy grid and with controlled quadrature, a bit-level match with the Py
 kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
 calibration modes, and LSV Monte Carlo against the LSV PDE.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
@@ -172,6 +177,6 @@ Python.
 * In prepared-grid queries, a `fourier` argument replaces all preparation premium tolerances;
   Python merges only the keys given.
 * Rough LogSV, regime-switching LogSV, LSV and Dupire fitters, factor HJM rates,
-  Hawkes jump-diffusion, t-distribution and inverse-gamma pricers, TGARCH, basket models,
+  Hawkes jump-diffusion pricer, TGARCH, basket models,
   estimation and forecasting, products (accumulators, reverse convertibles), plotting, data
   fetching and the paper replication scripts.

@@ -12,6 +12,7 @@ SECTION is one of
     jumps       PDE jump operators: translations, exponential marks, Poisson processes in the solvers
     lsv         LSV model: leverage surfaces, backbones and fixed log-forward jumps in LogSvPdePricer;
                 parametric local-volatility formulas
+    terminal    one-maturity terminal laws: Student-t (prices, drift, calibration) and inverse-gamma/normal
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -622,10 +623,80 @@ def section_lsv():
     put("plv_prices", flat(res.prices))
 
 
+def section_terminal():
+    from scipy.special import betainc, roots_genlaguerre
+    import stochvolmodels.models.tdist.distribution as td
+    from stochvolmodels.pricers.tdist.analytics import compute_vanilla_price_tdist, infer_implied_vol_tdist
+    from stochvolmodels.pricers.tdist_pricer import TdistPricer, TdistParams, TdistTerminalModel
+    from stochvolmodels.models.inverse_gamma import InverseGammaNormalParams, InverseGammaNormalTerminalModel
+    from stochvolmodels.pricers.inverse_gamma_pricer import InverseGammaNormalPricer
+    from stochvolmodels.data.option_chain import OptionSlice
+
+    put("tdist_betainc", [betainc(a, b, x) for a, b, x in
+                          ((2.25, 0.5, 0.3), (1.5, 0.5, 0.97), (5.0, 0.5, 0.001), (2.0, 3.0, 0.6), (10.0, 0.5, 0.999))])
+    xs = (-1.2, -0.3, 0.0, 0.15, 0.8)
+    for nu in (2.5, 4.5, 10.0):
+        put(f"tdist_law_{nu}", [f(x, mu=0.05, vol=0.3, nu=nu, ttm=0.5) for f in
+                                (td.pdf_tdist, td.cdf_tdist, td.cum_mean_tdist) for x in xs])
+    cases = ((0.0, 0.2, 3.0, 0.25), (0.03, 0.5, 4.5, 1.0), (0.05, 1.2, 2.5, 2.0), (-0.01, 0.8, 8.0, 0.5))
+    put("tdist_drift", [td.imply_drift_tdist(rf_rate=r, vol=v, nu=n, ttm=t) for r, v, n, t in cases])
+    put("tdist_default", [td.compute_default_prob_tdist(ttm=t, vol=v, nu=n, rf_rate=r) for r, v, n, t in cases])
+    put("tdist_forward", [td.compute_forward_tdist(100.0, ttm=t, vol=v, nu=n, rf_rate=r) for r, v, n, t in cases])
+    strikes = np.array([60.0, 90.0, 100.0, 110.0, 150.0])
+    vals = []
+    for r, v, n, t in cases:
+        for ot in ("C", "P"):
+            vals.extend(compute_vanilla_price_tdist(spot=100.0, strikes=strikes, ttm=t, vol=v, nu=n,
+                                                    optiontypes=np.array([ot] * 5), rf_rate=r))
+    put("tdist_prices", vals)
+    put("tdist_prices_flat", compute_vanilla_price_tdist(spot=100.0, strikes=strikes, ttm=1.0, vol=0.4, nu=4.0,
+                                                         optiontypes=np.array(["C", "P", "C", "P", "C"]),
+                                                         rf_rate=0.02, is_compute_risk_neutral_mu=False))
+    put("tdist_ivs", [infer_implied_vol_tdist(spot=100.0, ttm=0.5, strike=k, given_price=p, rf_rate=0.01,
+                                              optiontype=ot, nu=4.5)
+                      for k, p, ot in ((90.0, 3.0, "P"), (100.0, 9.0, "C"), (120.0, 2.5, "C"))])
+    chain = OptionChain(ttms=np.array([0.25, 1.0]), forwards=np.array([100.0, 101.0]),
+                        discfactors=np.array([0.995, 0.97]),
+                        strikes_ttms=(np.array([80.0, 100.0, 120.0]), np.array([70.0, 100.0, 140.0])),
+                        optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "P", "C"])),
+                        ids=np.array(["3m", "1y"]))
+    params = TdistParams(drift=0.02, vol=0.35, nu=4.0, ttm=1.0)
+    put("tdist_chain", flat(TdistPricer().price_chain(chain, params)))
+    put("tdist_chain_iv", flat(TdistPricer().compute_model_ivols_for_chain(chain, params)))
+    rate = 0.03
+    d = td.imply_drift_tdist(rf_rate=rate, vol=0.4, nu=5.0, ttm=0.5)
+    tm = TdistTerminalModel(TdistParams(drift=d, vol=0.4, nu=5.0, ttm=0.5))
+    sl = OptionSlice(ttm=0.5, forward=100.0, strikes=np.array([70.0, 95.0, 100.0, 130.0]),
+                     optiontypes=np.array(["P", "P", "C", "C"]), id="6m", discfactor=np.exp(-rate * 0.5))
+    put("tdist_terminal", np.r_[tm.price_european(sl), tm.implied_vols(sl)])
+    btc = get_btc_test_chain_data()
+    fits = TdistPricer().calibrate_model_params_to_chain(btc)
+    put("tdist_calib", [v for p in fits.values() for v in (p.vol, p.nu, p.drift)])
+
+    # inverse gamma / normal
+    for n, a in ((8, 0.5), (40, 2.0), (256, 1.5), (256, 4.0)):
+        x, w = roots_genlaguerre(n, a)
+        put(f"ig_rule_{n}_{a}", np.r_[x, w / w.sum()])
+    for key, prm in (("a", InverseGammaNormalParams(alpha=3.0, beta=0.08, c=1.0, q=-0.5, ttm=1.0)),
+                     ("b", InverseGammaNormalParams(alpha=1.8, beta=0.02, c=0.6, q=0.3, ttm=0.25)),
+                     ("c", InverseGammaNormalParams(alpha=6.0, beta=0.5, c=0.3, q=0.0, ttm=2.0))):
+        m = InverseGammaNormalTerminalModel(prm)
+        df = np.exp(-0.02 * prm.ttm)
+        sl = OptionSlice(ttm=prm.ttm, forward=100.0, strikes=np.array([50.0, 80.0, 100.0, 100.0, 125.0, 200.0]),
+                         optiontypes=np.array(["P", "P", "C", "P", "C", "C"]), id="s", discfactor=df)
+        put(f"ig_model_{key}", np.r_[m.martingale_shift(discfactor=df), m.default_probability(discfactor=df),
+                                     m.mean_mixing_variance, m.price_european(sl), m.implied_vols(sl)])
+    prm = InverseGammaNormalParams(alpha=3.0, beta=0.08, c=1.0, q=-0.5, ttm=1.0)
+    ch = OptionChain(ttms=np.array([1.0]), forwards=np.array([100.0]), discfactors=np.array([0.97]),
+                     strikes_ttms=(np.array([70.0, 100.0, 130.0]),), optiontypes_ttms=(np.array(["P", "C", "C"]),),
+                     ids=np.array(["1y"]))
+    put("ig_chain", flat(InverseGammaNormalPricer().price_chain(ch, prm, quadrature_order=64)))
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
         {"core": section_core, "controlled": section_controlled, "calib": section_calib,
          "prepared": section_prepared, "pde": section_pde, "jumps": section_jumps,
-         "lsv": section_lsv}[section]()
+         "lsv": section_lsv, "terminal": section_terminal}[section]()
     print(f"wrote section {section} to {path}")

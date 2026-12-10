@@ -28,6 +28,8 @@ module stochvolmodels
    use svm_pde_1d
    use svm_pde_2d
    use svm_lsv
+   use svm_tdist
+   use svm_inverse_gamma
    use svm_pde_pricers
    use svm_logsv_sensitivities
    use svm_gmm

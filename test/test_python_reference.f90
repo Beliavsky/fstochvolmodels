@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,10 +40,11 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(7) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(8) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
-                                              'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt']
+                                              'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
+                                              'test/reference/python_terminal.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -60,6 +61,7 @@ program test_python_reference
    call pde_cases()
    call jump_cases()
    call lsv_cases()
+   call terminal_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -847,6 +849,92 @@ contains
       vr = vp%price_chain_detailed(chain3, lv)
       call compare('plv_prices', flatten(vr%prices), 1e-9_dp, 1e-10_dp)
    end subroutine lsv_cases
+
+   !> Student-t and inverse-gamma/normal terminal laws
+   subroutine terminal_cases()
+      real(dp) :: xs(5), cases(4, 4), strikes(5), nus(3), alphas(4), ks(6), prm(5, 3)
+      real(dp), allocatable :: v(:), nodes(:), weights(:)
+      integer :: i, j, k, orders(4)
+      character(len=2) :: ot
+      character(len=32) :: key
+      character(len=8), parameter :: law_keys(3) = [character(len=8) :: '2.5', '4.5', '10.0']
+      character(len=8), parameter :: rule_keys(4) = [character(len=8) :: '8_0.5', '40_2.0', '256_1.5', '256_4.0']
+      type(option_chain_t) :: chain, btc_chain
+      type(tdist_params_t) :: tp
+      type(tdist_params_t), allocatable :: fits(:)
+      type(inverse_gamma_model_t) :: m
+      real(dp) :: d, df
+      call compare('tdist_betainc', [betainc(2.25_dp, 0.5_dp, 0.3_dp), betainc(1.5_dp, 0.5_dp, 0.97_dp), &
+                   betainc(5.0_dp, 0.5_dp, 0.001_dp), betainc(2.0_dp, 3.0_dp, 0.6_dp), betainc(10.0_dp, 0.5_dp, 0.999_dp)], &
+                   1e-13_dp, 1e-300_dp)
+      xs = [-1.2_dp, -0.3_dp, 0.0_dp, 0.15_dp, 0.8_dp]
+      nus = [2.5_dp, 4.5_dp, 10.0_dp]
+      do k = 1, 3
+         v = [(pdf_tdist(xs(i), 0.05_dp, 0.3_dp, nus(k), 0.5_dp), i = 1, 5), &
+              (cdf_tdist(xs(i), 0.05_dp, 0.3_dp, nus(k), 0.5_dp), i = 1, 5), &
+              (cum_mean_tdist(xs(i), 0.05_dp, 0.3_dp, nus(k), 0.5_dp), i = 1, 5)]
+         call compare('tdist_law_'//trim(law_keys(k)), v, 1e-12_dp, 1e-300_dp)
+      end do
+      cases = reshape([0.0_dp, 0.2_dp, 3.0_dp, 0.25_dp, 0.03_dp, 0.5_dp, 4.5_dp, 1.0_dp, &
+                       0.05_dp, 1.2_dp, 2.5_dp, 2.0_dp, -0.01_dp, 0.8_dp, 8.0_dp, 0.5_dp], [4, 4])
+      call compare('tdist_drift', [(imply_drift_tdist(cases(1, i), cases(2, i), cases(3, i), cases(4, i)), i = 1, 4)], &
+                   1e-8_dp, 1e-11_dp)
+      call compare('tdist_default', [(compute_default_prob_tdist(cases(4, i), cases(2, i), cases(3, i), cases(1, i)), &
+                                       i = 1, 4)], 1e-8_dp, 1e-14_dp)
+      call compare('tdist_forward', [(compute_forward_tdist(100.0_dp, cases(4, i), cases(2, i), cases(3, i), cases(1, i)), &
+                                       i = 1, 4)], 1e-10_dp, 1e-10_dp)
+      strikes = [60.0_dp, 90.0_dp, 100.0_dp, 110.0_dp, 150.0_dp]
+      v = [real(dp) ::]
+      do i = 1, 4
+         do k = 1, 2
+            ot = merge('C ', 'P ', k == 1)
+            v = [v, (compute_vanilla_price_tdist(100.0_dp, strikes(j), cases(4, i), cases(2, i), cases(3, i), ot, &
+                                                 cases(1, i)), j = 1, 5)]
+         end do
+      end do
+      call compare('tdist_prices', v, 1e-8_dp, 1e-9_dp)
+      call compare('tdist_prices_flat', [(compute_vanilla_price_tdist(100.0_dp, strikes(j), 1.0_dp, 0.4_dp, 4.0_dp, &
+                   merge('C ', 'P ', mod(j, 2) == 1), 0.02_dp, is_compute_risk_neutral_mu=.false.), j = 1, 5)], &
+                   1e-12_dp, 1e-12_dp)
+      call compare('tdist_ivs', [infer_implied_vol_tdist(100.0_dp, 0.5_dp, 90.0_dp, 3.0_dp, 0.01_dp, 'P', 4.5_dp), &
+                   infer_implied_vol_tdist(100.0_dp, 0.5_dp, 100.0_dp, 9.0_dp, 0.01_dp, 'C', 4.5_dp), &
+                   infer_implied_vol_tdist(100.0_dp, 0.5_dp, 120.0_dp, 2.5_dp, 0.01_dp, 'C', 4.5_dp)], 1e-8_dp, 1e-10_dp)
+      chain = new_option_chain([0.25_dp, 1.0_dp], [100.0_dp, 101.0_dp], [vec_t([80.0_dp, 100.0_dp, 120.0_dp]), &
+                               vec_t([70.0_dp, 100.0_dp, 140.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'P ', 'C '])], discfactors=[0.995_dp, 0.97_dp])
+      tp = tdist_params_t(drift=0.02_dp, vol=0.35_dp, nu=4.0_dp, ttm=1.0_dp)
+      call compare('tdist_chain', flatten(tdist_price_chain(chain, tp)), 1e-12_dp, 1e-12_dp)
+      call compare('tdist_chain_iv', flatten(tdist_compute_model_ivols_for_chain(chain, tp)), 1e-9_dp, 1e-10_dp)
+      d = imply_drift_tdist(0.03_dp, 0.4_dp, 5.0_dp, 0.5_dp)
+      tp = tdist_params_t(drift=d, vol=0.4_dp, nu=5.0_dp, ttm=0.5_dp)
+      chain = slice_to_chain(0.5_dp, 100.0_dp, [70.0_dp, 95.0_dp, 100.0_dp, 130.0_dp], ['P ', 'P ', 'C ', 'C '], &
+                             discfactor=exp(-0.03_dp*0.5_dp))
+      call compare('tdist_terminal', [tdist_terminal_price_european(tp, chain), tdist_terminal_implied_vols(tp, chain)], &
+                   1e-8_dp, 1e-9_dp)
+      btc_chain = get_btc_test_chain_data()
+      fits = tdist_calibrate_model_params_to_chain(btc_chain)
+      call compare('tdist_calib', [(fits(i)%vol, fits(i)%nu, fits(i)%drift, i = 1, size(fits))], 2e-3_dp, 1e-4_dp)
+
+      orders = [8, 40, 256, 256]
+      alphas = [0.5_dp, 2.0_dp, 1.5_dp, 4.0_dp]
+      do k = 1, 4
+         call gen_laguerre_rule(orders(k), alphas(k), nodes, weights)
+         call compare('ig_rule_'//trim(rule_keys(k)), [nodes, weights], 1e-10_dp, 1e-14_dp)
+      end do
+      prm = reshape([3.0_dp, 0.08_dp, 1.0_dp, -0.5_dp, 1.0_dp, 1.8_dp, 0.02_dp, 0.6_dp, 0.3_dp, 0.25_dp, &
+                     6.0_dp, 0.5_dp, 0.3_dp, 0.0_dp, 2.0_dp], [5, 3])
+      ks = [50.0_dp, 80.0_dp, 100.0_dp, 100.0_dp, 125.0_dp, 200.0_dp]
+      do k = 1, 3
+         m = new_inverse_gamma_model(inverse_gamma_params_t(prm(1, k), prm(2, k), prm(3, k), prm(4, k), prm(5, k)))
+         df = exp(-0.02_dp*prm(5, k))
+         chain = slice_to_chain(prm(5, k), 100.0_dp, ks, ['P ', 'P ', 'C ', 'P ', 'C ', 'C '], discfactor=df)
+         call compare('ig_model_'//achar(iachar('a') + k - 1), [m%martingale_shift(df), m%default_probability(df), &
+                      m%mean_mixing_variance, m%price_european(chain), m%implied_vols(chain)], 1e-9_dp, 1e-11_dp)
+      end do
+      chain = slice_to_chain(1.0_dp, 100.0_dp, [70.0_dp, 100.0_dp, 130.0_dp], ['P ', 'C ', 'C '], discfactor=0.97_dp)
+      call compare('ig_chain', flatten(inverse_gamma_price_chain(chain, inverse_gamma_params_t(3.0_dp, 0.08_dp, 1.0_dp, &
+                   -0.5_dp, 1.0_dp), quadrature_order=64)), 1e-9_dp, 1e-11_dp)
+   end subroutine terminal_cases
 
    subroutine lsv_pde_case(key, pricer, m, chain)
       character(len=*), intent(in) :: key

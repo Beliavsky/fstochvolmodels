@@ -34,6 +34,7 @@ module svm_option_chain
       procedure :: get_chain_skews => chain_get_skews
       procedure :: compute_model_ivols_from_chain_data => chain_model_ivols
       procedure :: get_slice_varswap_strikes => chain_varswap_strikes
+      procedure :: get_slices_as_chain => chain_get_slices
       procedure :: validate => chain_validate
       procedure :: print => chain_print
    end type option_chain_t
@@ -107,6 +108,24 @@ contains
          end if
       end do
    end subroutine chain_validate
+
+   !> chain of the slices idx with their quotes (OptionChain.get_slices_as_chain by position)
+   function chain_get_slices(self, idx) result(chain)
+      class(option_chain_t), intent(in) :: self
+      integer, intent(in) :: idx(:)
+      type(option_chain_t) :: chain
+      chain%ttms = self%ttms(idx)
+      chain%forwards = self%forwards(idx)
+      chain%discfactors = self%discfactors(idx)
+      chain%discount_rates = self%discount_rates(idx)
+      chain%strikes_ttms = self%strikes_ttms(idx)
+      chain%optiontypes_ttms = self%optiontypes_ttms(idx)
+      chain%ids = self%ids(idx)
+      if (allocated(self%bid_ivs)) chain%bid_ivs = self%bid_ivs(idx)
+      if (allocated(self%ask_ivs)) chain%ask_ivs = self%ask_ivs(idx)
+      if (allocated(self%mid_ivs)) chain%mid_ivs = self%mid_ivs(idx)
+      chain%ticker = self%ticker
+   end function chain_get_slices
 
    pure integer function chain_n_slices(self)
       class(option_chain_t), intent(in) :: self
