@@ -31,6 +31,10 @@ module svm_fourier_quadrature
    real(dp), parameter, public :: gk_fine(GK_N) = [kronrod(8:2:-1), kronrod]
    real(dp), parameter, public :: gk_embedded(GK_N) = [gauss(8:2:-1), gauss]
 
+   !> output quantity of a quote row: discounted premium, its derivative in a model state
+   !> variable, or the forward delta and gamma of the premium
+   integer, parameter, public :: QTY_PRICE = 0, QTY_STATE = 1, QTY_DELTA = 2, QTY_GAMMA = 3
+
    !> tolerances and work limits (Python keyword names); per-quote tolerances and time
    !> values, when allocated, hold one strike-aligned vector per expiry
    type, public :: fourier_settings_t
@@ -153,31 +157,46 @@ contains
    end function plan_price_vanillas
 
    !> invert derivative numerators (n_nodes, n_columns) of the half-contour integral to
-   !> premium sensitivities (n_strikes, n_columns), quantity 'state'
-   function plan_vanilla_sensitivities(self, derivatives, forward, strikes, discfactor) result(values)
+   !> premium sensitivities (n_strikes, n_columns); quantities(c) gives the units of column c
+   !> (default QTY_STATE). The additive call term of the forward delta is not included.
+   function plan_vanilla_sensitivities(self, derivatives, forward, strikes, discfactor, quantities) result(values)
       class(fourier_plan_t), intent(in) :: self
       complex(dp), intent(in) :: derivatives(:, :)
       real(dp), intent(in) :: forward, strikes(:), discfactor
+      integer, intent(in), optional :: quantities(:)
       real(dp) :: values(size(strikes), size(derivatives, 2))
       complex(dp) :: weighted(size(derivatives, 1), size(derivatives, 2)), phase(size(derivatives, 1))
-      integer :: k, c
-      real(dp) :: scale
+      integer :: k, c, qty(size(derivatives, 2))
+      qty = QTY_STATE
+      if (present(quantities)) qty = quantities
       do c = 1, size(derivatives, 2)
          weighted(:, c) = derivatives(:, c)*(self%weights/(self%nodes**2 + 0.25_dp))
       end do
       do k = 1, size(strikes)
          phase = exp(-iu*(log(forward) - log(strikes(k)))*self%nodes)
-         scale = half_contour_scale(forward, strikes(k), discfactor)
          do c = 1, size(derivatives, 2)
-            values(k, c) = -scale*real(sum(phase*weighted(:, c)), dp)
+            values(k, c) = -half_contour_scale(forward, strikes(k), discfactor, qty(c)) &
+                           *real(sum(phase*weighted(:, c)), dp)
          end do
       end do
    end function plan_vanilla_sensitivities
 
-   !> discounted sqrt(F K)/pi scale of the half-contour integral
-   pure elemental real(dp) function half_contour_scale(forward, strike, discount)
+   !> discounted sqrt(F K)/pi scale of the half-contour integral, including the inverse
+   !> forward powers of the forward delta (1/F) and gamma (1/F^2) numerators
+   pure elemental real(dp) function half_contour_scale(forward, strike, discount, quantity)
       real(dp), intent(in) :: forward, strike, discount
-      half_contour_scale = discount*sqrt(forward)*sqrt(strike)/pi
+      integer, intent(in), optional :: quantity
+      integer :: q
+      q = QTY_PRICE
+      if (present(quantity)) q = quantity
+      select case (q)
+      case (QTY_DELTA)
+         half_contour_scale = discount*(sqrt(strike)/sqrt(forward))/pi
+      case (QTY_GAMMA)
+         half_contour_scale = discount*(sqrt(strike)/sqrt(forward))/pi/forward
+      case default
+         half_contour_scale = discount*sqrt(forward)*sqrt(strike)/pi
+      end select
    end function half_contour_scale
 
    !> half of each quote's discounted premium tolerance atol + rtol * time value
@@ -216,9 +235,16 @@ contains
    !> With scenario_count > 1, transform rows are scenario-major and prices holds one
    !> array per row. initial_edges/initial_refinements start a validation run from a
    !> prescribed partition. ok = .false. with msg and diagnostics on failure.
+   !>
+   !> Options used by prepared grids (svm_prepared_fourier): rows may repeat a maturity;
+   !> quantities(r) selects a premium (the transform row is log M) or a derivative (the row is
+   !> the differentiated half-contour numerator); budgets(r) replaces the tolerances of
+   !> settings for row r; fixed_plan values all rows on a frozen grid and fails instead of
+   !> refining; discarded_evaluations carries cumulative work of earlier preparations.
    subroutine integrate_vanilla_chain(transform, ttms, forwards, discfactors, strikes_ttms, optiontypes_ttms, &
                                       is_spot_measure, settings, plan, prices, diag, ok, msg, seed_panels, &
-                                      scenario_count, initial_edges, initial_refinements)
+                                      scenario_count, initial_edges, initial_refinements, quantities, budgets, &
+                                      fixed_plan, discarded_evaluations)
       class(chain_transform_t), intent(inout) :: transform
       real(dp), intent(in) :: ttms(:), forwards(:), discfactors(:)
       type(vec_t), intent(in) :: strikes_ttms(:)
@@ -233,13 +259,18 @@ contains
       integer, intent(in), optional :: seed_panels, scenario_count
       real(dp), intent(in), optional :: initial_edges(:)
       integer, intent(in), optional :: initial_refinements
+      integer, intent(in), optional :: quantities(:)
+      type(vec_t), intent(in), optional :: budgets(:)
+      type(fourier_plan_t), intent(in), optional :: fixed_plan
+      integer, intent(in), optional :: discarded_evaluations
 
       type(panel_t), allocatable :: panels(:), new_panels(:)
       integer :: n_exp, nsc, n_rows, nq, r, e, q, k, seeds, evaluations, refinements, idx, i, last_shell
-      integer, allocatable :: q_row(:), shells(:)
+      integer, allocatable :: q_row(:), shells(:), row_qty(:)
       real(dp), allocatable :: q_strike(:), q_lm(:), q_scale(:), budget(:), resolution(:), tail(:), ratio(:)
       real(dp), allocatable :: ends(:), shell_ends(:), edges(:), row_fwd(:), row_df(:), row_ttm(:)
       real(dp) :: real_phi, initial_cutoff, max_cutoff, left, right, mid
+      logical :: fixed
       integer :: max_nodes, max_refinements
       logical :: tail_known
       complex(dp), allocatable :: row_samples(:)
@@ -265,13 +296,19 @@ contains
       real_phi = merge(-0.5_dp, 0.5_dp, is_spot_measure)
 
       ! quotes of all rows, scenario-major
-      allocate (row_fwd(n_rows), row_df(n_rows), row_ttm(n_rows))
+      fixed = present(fixed_plan)
+      allocate (row_fwd(n_rows), row_df(n_rows), row_ttm(n_rows), row_qty(n_rows))
       nq = 0
       do r = 1, n_rows
          e = mod(r - 1, n_exp) + 1
          row_fwd(r) = forwards(e); row_df(r) = discfactors(e); row_ttm(r) = ttms(e)
+         row_qty(r) = QTY_PRICE
+         if (present(quantities)) row_qty(r) = quantities(e)
          nq = nq + size(strikes_ttms(e)%v)
       end do
+      if (present(budgets)) then
+         if (size(budgets) /= n_exp) error stop 'integrate_vanilla_chain: one budget vector per row'
+      end if
       allocate (q_row(nq), q_strike(nq), q_lm(nq), q_scale(nq), budget(nq))
       q = 0
       do r = 1, n_rows
@@ -280,7 +317,9 @@ contains
          k = size(strikes_ttms(e)%v)
          q_row(q + 1:q + k) = r
          q_strike(q + 1:q + k) = strikes_ttms(e)%v
-         if (allocated(st%price_atol_quotes)) then
+         if (present(budgets)) then
+            budget(q + 1:q + k) = budgets(e)%v
+         else if (allocated(st%price_atol_quotes)) then
             if (allocated(st%time_values)) then
                budget(q + 1:q + k) = premium_budget(k, st%price_atol, st%price_rtol, st%price_atol_quotes(e)%v, &
                                                     st%time_values(e)%v)
@@ -295,32 +334,39 @@ contains
          q = q + k
       end do
       q_lm = log(row_fwd(q_row)) - log(q_strike)
-      q_scale = half_contour_scale(row_fwd(q_row), q_strike, row_df(q_row))
+      q_scale = half_contour_scale(row_fwd(q_row), q_strike, row_df(q_row), row_qty(q_row))
       allocate (resolution(nq), tail(nq))
       resolution = huge(1.0_dp); tail = huge(1.0_dp)
       tail_known = .false.
       evaluations = 0
+      if (present(discarded_evaluations)) evaluations = discarded_evaluations
       refinements = 0
       if (present(initial_refinements)) refinements = initial_refinements
       allocate (panels(0))
 
       ! starting partition
-      if (present(initial_edges)) then
-         if (initial_edges(size(initial_edges)) > max_cutoff) then
+      if (fixed) then
+         edges = fixed_plan%edges
+      else if (present(initial_edges)) then
+         edges = initial_edges
+      end if
+      if (allocated(edges)) then
+         if (edges(size(edges)) > max_cutoff) then
             call fail('validation cutoff budget exhausted'); return
          end if
          if (refinements > max_refinements) then
             call fail('validation refinement budget exhausted'); return
          end if
          shell_ends = [initial_cutoff]
-         do while (shell_ends(size(shell_ends)) < initial_edges(size(initial_edges)))
+         do while (shell_ends(size(shell_ends)) < edges(size(edges)))
             shell_ends = [shell_ends, 2.0_dp*shell_ends(size(shell_ends))]
          end do
-         allocate (shells(size(initial_edges) - 1))
+         allocate (shells(size(edges) - 1))
          do i = 1, size(shells)
-            shells(i) = searchsorted_left(shell_ends, initial_edges(i + 1)) - 1
+            shells(i) = searchsorted_left(shell_ends, edges(i + 1)) - 1
          end do
-         call sample(initial_edges, shells, panels)
+         call sample(edges, shells, panels)
+         deallocate (edges)
          if (.not. ok) return
       else
          ends = [initial_cutoff]
@@ -343,6 +389,9 @@ contains
             tail_known = .true.
          end if
          if (any(resolution > budget)) then
+            if (fixed) then
+               call fail('prepared grid requires panel refinement'); return
+            end if
             if (refinements >= max_refinements) then
                call fail('panel refinement budget exhausted'); return
             end if
@@ -361,6 +410,9 @@ contains
             panels = [panels(1:idx - 1), new_panels, panels(idx + 1:)]
             refinements = refinements + 1
          else if (any(tail > budget)) then
+            if (fixed) then
+               call fail('prepared grid requires a wider cutoff'); return
+            end if
             right = panels(size(panels))%right
             if (right > max_cutoff/2.0_dp) then
                call fail('cutoff budget exhausted'); return
@@ -373,25 +425,51 @@ contains
          end if
       end do
 
-      allocate (edges(size(panels) + 1))
-      edges(1) = 0.0_dp
-      do i = 1, size(panels)
-         edges(i + 1) = panels(i)%right
-      end do
-      plan = make_plan(edges)
+      if (fixed) then
+         plan = fixed_plan
+      else
+         allocate (edges(size(panels) + 1))
+         edges(1) = 0.0_dp
+         do i = 1, size(panels)
+            edges(i + 1) = panels(i)%right
+         end do
+         plan = make_plan(edges)
+      end if
       allocate (prices(n_rows))
       do r = 1, n_rows
          e = mod(r - 1, n_exp) + 1
          row_samples = [(panels(i)%samples(r, :), i=1, size(panels))]
-         prices(r)%v = plan%price_vanillas(row_samples, row_fwd(r), strikes_ttms(e)%v, optiontypes_ttms(e)%v, &
-                                           row_df(r), is_spot_measure)
+         if (row_qty(r) == QTY_PRICE) then
+            prices(r)%v = plan%price_vanillas(row_samples, row_fwd(r), strikes_ttms(e)%v, optiontypes_ttms(e)%v, &
+                                              row_df(r), is_spot_measure)
+         else
+            call row_sensitivities(prices(r)%v)
+            ! derivative of the additive D*F call term
+            if (row_qty(r) == QTY_DELTA) then
+               where (optiontypes_ttms(e)%v == 'C' .or. optiontypes_ttms(e)%v == 'IC') &
+                  prices(r)%v = prices(r)%v + row_df(r)
+            end if
+         end if
          if (.not. all(is_finite(prices(r)%v))) then
-            call fail('nonfinite vanilla premium'); return
+            if (row_qty(r) == QTY_PRICE) then
+               call fail('nonfinite vanilla premium')
+            else
+               call fail('nonfinite vanilla sensitivity')
+            end if
+            return
          end if
       end do
       call make_diagnostics()
 
    contains
+
+      subroutine row_sensitivities(out)
+         real(dp), allocatable, intent(out) :: out(:)
+         real(dp), allocatable :: sens(:, :)
+         sens = plan%vanilla_sensitivities(reshape(row_samples, [size(row_samples), 1]), row_fwd(r), &
+                                           strikes_ttms(e)%v, row_df(r), [row_qty(r)])
+         out = sens(:, 1)
+      end subroutine row_sensitivities
 
       function shell_mass(shell) result(m)
          integer, intent(in) :: shell
@@ -445,9 +523,15 @@ contains
             call fail('frequency evaluation budget exhausted'); return
          end if
          allocate (nodes(GK_N, np_), fine(GK_N, np_), coarse(GK_N, np_))
-         call map_panels(pedges, nodes, fine, coarse, okm)
-         if (.not. okm) then
-            call fail('panel nodes cannot be resolved in floating point'); return
+         if (fixed) then
+            nodes = reshape(fixed_plan%nodes, [GK_N, np_])
+            fine = reshape(fixed_plan%weights, [GK_N, np_])
+            coarse = reshape(fixed_plan%embedded_weights, [GK_N, np_])
+         else
+            call map_panels(pedges, nodes, fine, coarse, okm)
+            if (.not. okm) then
+               call fail('panel nodes cannot be resolved in floating point'); return
+            end if
          end if
          u = reshape(nodes, [GK_N*np_])
          phi = real_phi + iu*u
@@ -459,12 +543,21 @@ contains
          if (size(values, 1) /= n_rows .or. size(values, 2) /= size(phi)) &
             error stop 'log transform needs one value per expiry and contour point'
          if (.not. all(is_finite(real(values))) .or. .not. all(is_finite(aimag(values)))) then
-            call fail('nonfinite log transform'); return
+            if (all(row_qty == QTY_PRICE)) then
+               call fail('nonfinite log transform')
+            else
+               call fail('nonfinite log transform or differentiated numerator')
+            end if
+            return
          end if
          denom = u**2 + 0.25_dp
          allocate (kernels(n_rows, size(phi)))
          do r = 1, n_rows
-            kernels(r, :) = exp(values(r, :))/denom
+            if (row_qty(r) == QTY_PRICE) then
+               kernels(r, :) = exp(values(r, :))/denom
+            else
+               kernels(r, :) = values(r, :)/denom
+            end if
          end do
          if (.not. all(is_finite(real(kernels))) .or. .not. all(is_finite(aimag(kernels)))) then
             call fail('nonfinite premium integral'); return

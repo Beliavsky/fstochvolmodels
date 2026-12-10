@@ -19,6 +19,7 @@ fpm run calibrate_btc_logsv --profile release --flag "-fopenmp"           # READ
 fpm run calibrate_btc_logsv --profile release --flag "-fopenmp" -- legacy # uniform-grid objective
 fpm run logsv_vs_heston_btc --profile release --flag "-fopenmp"
 fpm run logsv_densities --profile release --flag "-fopenmp"
+fpm run prepared_grid --profile release --flag "-fopenmp"           # scenarios and greeks
 ```
 
 `-fopenmp` is optional. It parallelises the affine-expansion ODEs and the calibration Jacobian over
@@ -38,6 +39,25 @@ prices = logsv_chain_pricer(params, chain, fourier=fourier) ! controlled quadrat
 ivols  = chain%compute_model_ivols_from_chain_data(prices)
 ```
 
+A prepared grid keeps the transform coefficients of an accepted controlled grid. It reprices new
+quotes at the prepared maturities, initial-state scenarios, the state sensitivity and forward
+delta and gamma with no further transform evaluations. Every query is checked on the stored grid.
+A failed check returns `ok = .false.`; `refined_for` then evaluates only the new frequencies:
+
+```fortran
+type(prepared_fourier_grid_t) :: grid, risk
+type(vec_t), allocatable :: deltas(:), gammas(:), vegas(:)
+logical :: ok
+character(len=:), allocatable :: msg
+call logsv_prepare_fourier(chain, params, grid, ok, msg)        ! LogSVPricer.prepare_fourier
+call grid%price_chain(chain, prices, ok, msg, state=1.1_dp)     ! sigma0 scenario
+call grid%refined_for(chain, risk, ok, msg, sensitivity_atol=1e-7_dp, delta_atol=1e-7_dp, gamma_atol=1e-7_dp)
+call risk%state_sensitivity(chain, vegas, ok, msg, atol=1e-7_dp) ! d premium / d sigma0
+call risk%forward_greeks(chain, deltas, gammas, ok, msg, delta_atol=1e-7_dp, gamma_atol=1e-7_dp)
+```
+
+`heston_prepare_fourier` is the Heston counterpart, with the state `v0`.
+
 Per-maturity arrays (numba `List[np.ndarray]` in Python) are `type(vec_t)` arrays with an
 allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`, `'IC'` and `'IP'`.
 
@@ -51,6 +71,7 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_option_chain`, `svm_sample_chains` | `data/option_chain.py` (`OptionChain`), `utils/var_swap_pricer.py`, `data/sample_option_chains.py` (BTC chain) |
 | `svm_mgf_pricer` | `utils/mgf_pricer.py` |
 | `svm_fourier_quadrature` | `utils/_fourier_quadrature.py`: controlled Gauss–Kronrod quadrature (`fourier={}`) |
+| `svm_prepared_fourier` | `pricers/_prepared_fourier.py`, `pricers/_prepared_logsv.py`, `PreparedHestonGrid` |
 | `svm_fourier_calibration` | `pricers/_fourier_calibration.py`: stress preflight, fixed-grid fit, validation and restart |
 | `svm_ode` | `scipy.integrate.solve_ivp(method='RK45')`, including scipy's step control and default tolerances |
 | `svm_logsv_params` | `models/logsv/params.py` (classical model, with the optional vol backbone) |
@@ -85,6 +106,9 @@ written by the Python package itself through `tools/gen_reference.py` and compar
 * **Controlled Fourier:** the adaptive grids are identical to Python's (same panel edges,
   evaluation and refinement counts), prices agree to about 1e-10, and the calibration Jacobians to
   about 1e-14.
+* **Prepared grids:** for LogSV (both measures) and Heston, the prepared and refined grids are
+  identical to Python's, and every query passes or fails its grid check as in Python. Scenario
+  prices, state sensitivities and forward greeks agree to about 1e-13.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -97,15 +121,15 @@ on the legacy grid and with controlled quadrature, a bit-level match with the Py
 kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
 calibration modes.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
 ## Not translated
 
-* Prepared Fourier grids (`prepare_fourier`, `PreparedLogSVGrid`, `_prepared_fourier.py`) for
-  scenario repricing and forward delta and gamma.
 * The semi-analytic fixed-point and stiff BDF options of the affine-expansion ODE solver.
+* In prepared-grid queries, a `fourier` argument replaces all preparation premium tolerances;
+  Python merges only the keys given.
 * Rough LogSV, regime-switching LogSV, LSV and Dupire fitters, the PDE solvers, factor HJM rates,
   Hawkes jump-diffusion, t-distribution and inverse-gamma pricers, TGARCH, basket models,
   estimation and forecasting, products (accumulators, reverse convertibles), plotting, data

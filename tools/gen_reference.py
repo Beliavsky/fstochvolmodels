@@ -7,6 +7,7 @@ SECTION is one of
     core        legacy Fourier prices, IVs, densities, backbone, Heston, fixed-random MC (fast)
     controlled  controlled Fourier quadrature prices, plans and calibration Jacobians
     calib       legacy and controlled calibrations (slow: scipy solve_ivp per node)
+    prepared    prepared Fourier grids: scenario prices, state sensitivities, forward greeks, refinement
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -183,8 +184,81 @@ def section_calib():
     put("calib_heston_btc", [hfit.v0, hfit.theta, hfit.kappa, hfit.rho, hfit.volvol])
 
 
+def prepared_chains(scale):
+    """Seed chain at two maturities and new quotes at the second maturity."""
+    seed = OptionChain(
+        ttms=np.array([0.25, 1.0]), forwards=np.array([1.0, 1.0]) * scale,
+        discfactors=np.array([0.99, 0.96]),
+        strikes_ttms=(np.array([0.8, 0.9, 1.0, 1.1, 1.2]) * scale, np.array([0.7, 0.85, 1.0, 1.15, 1.4]) * scale),
+        optiontypes_ttms=(np.array(["P", "P", "C", "C", "C"]), np.array(["P", "P", "C", "C", "C"])),
+        ids=np.array(["3m", "1y"]))
+    new = OptionChain.slice_to_chain(1.0, 1.03 * scale, np.array([0.6, 0.95, 1.03, 1.5, 2.0]) * scale,
+                                     np.array(["P", "P", "C", "C", "C"]), 0.95)
+    return seed, new
+
+
+def put_grid(key, grid):
+    put(f"{key}_edges", grid._plan.edges)
+    put(f"{key}_evals", [grid.diagnostics.evaluations, grid.diagnostics.refinements])
+
+
+def attempt(key, fn):
+    """Store the values, or a failure flag when a prepared-grid check fails."""
+    try:
+        values = fn()
+    except fq.QuadratureError:
+        put(f"{key}_fail", [1.0])
+        return
+    if isinstance(values, tuple):
+        values = np.r_[flat(values[0]), flat(values[1])]
+    else:
+        values = flat(values)
+    put(key, values)
+
+
+def section_prepared():
+    cases = (
+        ("ph", HestonPricer(), HESTON_SETS["h1"], 100.0, "v0", 0.06),
+        ("pl", LogSVPricer(), LOGSV_SETS["alt"], 1.0, "sigma0", 0.35),
+    )
+    for tag, pricer, params, scale, state, other in cases:
+        seed, new = prepared_chains(scale)
+        sens = (lambda g, q, **kw: g.v0_sensitivity(q, **kw)) if tag == "ph" else \
+            (lambda g, q, **kw: g.sigma0_sensitivity(q, **kw))
+        grid = pricer.prepare_fourier(seed, params)
+        put_grid(f"{tag}_prep", grid)
+        attempt(f"{tag}_price_seed", lambda: grid.price_chain(seed))
+        attempt(f"{tag}_price_state", lambda: grid.price_chain(seed, **{state: other}))
+        attempt(f"{tag}_sens_seed", lambda: sens(grid, seed))
+        attempt(f"{tag}_greeks_seed", lambda: grid.forward_greeks(seed))
+        attempt(f"{tag}_price_new", lambda: grid.price_chain(new))
+        attempt(f"{tag}_price_tight", lambda: grid.price_chain(seed, fourier={"price_atol": 1e-12}))
+        risk = grid.refined_for(new, sensitivity_atol=1e-7, delta_atol=1e-7, gamma_atol=1e-7)
+        put_grid(f"{tag}_risk", risk)
+        attempt(f"{tag}_risk_price_new", lambda: risk.price_chain(new))
+        attempt(f"{tag}_risk_sens_new", lambda: sens(risk, new, atol=1e-7))
+        attempt(f"{tag}_risk_greeks_new", lambda: risk.forward_greeks(new, delta_atol=1e-7, gamma_atol=1e-7))
+        attempt(f"{tag}_risk_price_seed", lambda: risk.price_chain(seed))
+        tight = grid.refined_for(seed, fourier={"price_atol": 1e-9}, **{state: other})
+        put_grid(f"{tag}_tight", tight)
+        attempt(f"{tag}_tight_price", lambda: tight.price_chain(seed, fourier={"price_atol": 1e-9}, **{state: other}))
+        # strike-aligned preparation tolerances transfer only to identical quotes
+        aligned = pricer.prepare_fourier(seed, params, fourier={"price_atol": [np.full(5, 1e-7), np.full(5, 1e-7)]})
+        put_grid(f"{tag}_aligned", aligned)
+        attempt(f"{tag}_aligned_price_seed", lambda: aligned.price_chain(seed))
+    # inverse measure LogSV slice with inverse option codes
+    params = LOGSV_SETS["alt"]
+    inv = OptionChain.slice_to_chain(0.5, 1.0, np.array([0.8, 0.9, 1.0, 1.1, 1.2, 1.3]),
+                                     np.array(["IP", "IP", "IC", "C", "P", "IC"]), 0.98)
+    grid = LogSVPricer().prepare_fourier(inv, params, is_spot_measure=False)
+    put_grid("pl_inv", grid)
+    attempt("pl_inv_price", lambda: grid.price_chain(inv))
+    attempt("pl_inv_greeks", lambda: grid.forward_greeks(inv, delta_atol=1e-4, gamma_atol=1e-4))
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
-        {"core": section_core, "controlled": section_controlled, "calib": section_calib}[section]()
+        {"core": section_core, "controlled": section_controlled, "calib": section_calib,
+         "prepared": section_prepared}[section]()
     print(f"wrote section {section} to {path}")

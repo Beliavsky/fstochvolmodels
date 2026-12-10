@@ -1,12 +1,13 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared}.txt.
 !> A missing file or key is reported as SKIP.
 program test_python_reference
    use stochvolmodels
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(3) = [character(len=40) :: 'test/reference/python_core.txt', &
-                                              'test/reference/python_controlled.txt', 'test/reference/python_calib.txt']
+   character(len=*), parameter :: files(4) = [character(len=40) :: 'test/reference/python_core.txt', &
+                                              'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
+                                              'test/reference/python_prepared.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -19,6 +20,7 @@ program test_python_reference
    call core_cases()
    call controlled_cases()
    call calib_cases()
+   call prepared_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -267,6 +269,127 @@ contains
       hfit = heston_calibrate_model_params_to_chain(btc, BTC_HESTON_PARAMS())
       call compare('calib_heston_btc', [hfit%v0, hfit%theta, hfit%kappa, hfit%rho, hfit%volvol], 5e-4_dp, 1e-6_dp)
    end subroutine calib_cases
+
+   !> compare a prepared-grid result, or check that Python's check failed too
+   subroutine check(key, ok, msg, got, rtol, atol)
+      character(len=*), intent(in) :: key, msg
+      logical, intent(in) :: ok
+      type(vec_t), intent(in), optional :: got(:)
+      real(dp), intent(in) :: rtol, atol
+      if (ok) then
+         if (has_key(key//'_fail')) then
+            n_fail = n_fail + 1
+            write (*, '(a,a,a)') 'FAIL ', key, ': Python check failed, Fortran passed'
+         else
+            call compare(key, flatten(got), rtol, atol)
+         end if
+      else if (has_key(key)) then
+         n_fail = n_fail + 1
+         write (*, '(a,a,a,a)') 'FAIL ', key, ': Fortran check failed: ', msg
+      else
+         call compare(key//'_fail', [1.0_dp], 0.0_dp, 0.5_dp)
+      end if
+   end subroutine check
+
+   subroutine check_grid(key, g)
+      character(len=*), intent(in) :: key
+      type(prepared_fourier_grid_t), intent(in) :: g
+      call compare(key//'_edges', g%plan%edges, 1e-14_dp, 0.0_dp)
+      call compare(key//'_evals', [real(g%diagnostics%evaluations, dp), real(g%diagnostics%refinements, dp)], &
+                   0.0_dp, 0.5_dp)
+   end subroutine check_grid
+
+   subroutine prepared_cases()
+      character(len=2), parameter :: types(5) = ['P ', 'P ', 'C ', 'C ', 'C ']
+      type(option_chain_t) :: seed, new, inv
+      type(prepared_fourier_grid_t) :: grid, risk, tight, aligned
+      type(fourier_settings_t) :: fs_tight, fs_9, fs_aligned
+      type(vec_t), allocatable :: v(:), d(:), gm(:)
+      character(len=:), allocatable :: msg, tag
+      logical :: ok
+      real(dp) :: scale, other, patol
+      integer :: c
+      if (.not. has_key('ph_prep_edges')) then
+         call compare('ph_prep_edges', [0.0_dp], 0.0_dp, 0.0_dp)
+         return
+      end if
+      fs_tight%price_atol = 1e-12_dp
+      fs_9%price_atol = 1e-9_dp
+      fs_aligned%price_atol_quotes = [vec_t(spread(1e-7_dp, 1, 5)), vec_t(spread(1e-7_dp, 1, 5))]
+      do c = 1, 2
+         if (c == 1) then
+            tag = 'ph'; scale = 100.0_dp; other = 0.06_dp
+         else
+            tag = 'pl'; scale = 1.0_dp; other = 0.35_dp
+         end if
+         patol = 1e-9_dp*scale
+         seed = new_option_chain([0.25_dp, 1.0_dp], [1.0_dp, 1.0_dp]*scale, &
+                                 [vec_t([0.8_dp, 0.9_dp, 1.0_dp, 1.1_dp, 1.2_dp]*scale), &
+                                  vec_t([0.7_dp, 0.85_dp, 1.0_dp, 1.15_dp, 1.4_dp]*scale)], &
+                                 [cvec_t(types), cvec_t(types)], discfactors=[0.99_dp, 0.96_dp])
+         new = slice_to_chain(1.0_dp, 1.03_dp*scale, [0.6_dp, 0.95_dp, 1.03_dp, 1.5_dp, 2.0_dp]*scale, types, 0.95_dp)
+         call prepare(tag, seed, grid)
+         call check_grid(tag//'_prep', grid)
+         call grid%price_chain(seed, v, ok, msg)
+         call check(tag//'_price_seed', ok, msg, v, 1e-9_dp, patol)
+         call grid%price_chain(seed, v, ok, msg, state=other)
+         call check(tag//'_price_state', ok, msg, v, 1e-9_dp, patol)
+         call grid%state_sensitivity(seed, v, ok, msg)
+         call check(tag//'_sens_seed', ok, msg, v, 1e-9_dp, patol)
+         call grid%forward_greeks(seed, d, gm, ok, msg)
+         if (ok) v = [d, gm]
+         call check(tag//'_greeks_seed', ok, msg, v, 1e-9_dp, 1e-9_dp)
+         call grid%price_chain(new, v, ok, msg)
+         call check(tag//'_price_new', ok, msg, v, 1e-9_dp, patol)
+         call grid%price_chain(seed, v, ok, msg, fourier=fs_tight)
+         call check(tag//'_price_tight', ok, msg, v, 1e-9_dp, patol)
+         call grid%refined_for(new, risk, ok, msg, sensitivity_atol=1e-7_dp, delta_atol=1e-7_dp, gamma_atol=1e-7_dp)
+         if (.not. ok) write (*, '(a)') 'refined_for failed: '//msg
+         call check_grid(tag//'_risk', risk)
+         call risk%price_chain(new, v, ok, msg)
+         call check(tag//'_risk_price_new', ok, msg, v, 1e-9_dp, patol)
+         call risk%state_sensitivity(new, v, ok, msg, atol=1e-7_dp)
+         call check(tag//'_risk_sens_new', ok, msg, v, 1e-9_dp, patol)
+         call risk%forward_greeks(new, d, gm, ok, msg, delta_atol=1e-7_dp, gamma_atol=1e-7_dp)
+         if (ok) v = [d, gm]
+         call check(tag//'_risk_greeks_new', ok, msg, v, 1e-9_dp, 1e-9_dp)
+         call risk%price_chain(seed, v, ok, msg)
+         call check(tag//'_risk_price_seed', ok, msg, v, 1e-9_dp, patol)
+         call grid%refined_for(seed, tight, ok, msg, state=other, fourier=fs_9)
+         if (.not. ok) write (*, '(a)') 'refined_for failed: '//msg
+         call check_grid(tag//'_tight', tight)
+         call tight%price_chain(seed, v, ok, msg, state=other, fourier=fs_9)
+         call check(tag//'_tight_price', ok, msg, v, 1e-9_dp, 1e-3_dp*patol)
+         call prepare(tag, seed, aligned, fs_aligned)
+         call check_grid(tag//'_aligned', aligned)
+         call aligned%price_chain(seed, v, ok, msg)
+         call check(tag//'_aligned_price_seed', ok, msg, v, 1e-9_dp, patol)
+      end do
+      inv = slice_to_chain(0.5_dp, 1.0_dp, [0.8_dp, 0.9_dp, 1.0_dp, 1.1_dp, 1.2_dp, 1.3_dp], &
+                           ['IP', 'IP', 'IC', 'C ', 'P ', 'IC'], 0.98_dp)
+      call logsv_prepare_fourier(inv, logsv_sets('alt'), grid, ok, msg, is_spot_measure=.false.)
+      call check_grid('pl_inv', grid)
+      call grid%price_chain(inv, v, ok, msg)
+      call check('pl_inv_price', ok, msg, v, 1e-9_dp, 1e-9_dp)
+      call grid%forward_greeks(inv, d, gm, ok, msg, delta_atol=1e-4_dp, gamma_atol=1e-4_dp)
+      if (ok) v = [d, gm]
+      call check('pl_inv_greeks', ok, msg, v, 1e-9_dp, 1e-9_dp)
+   end subroutine prepared_cases
+
+   subroutine prepare(tag, chain, g, fs)
+      character(len=*), intent(in) :: tag
+      type(option_chain_t), intent(in) :: chain
+      type(prepared_fourier_grid_t), intent(out) :: g
+      type(fourier_settings_t), intent(in), optional :: fs
+      character(len=:), allocatable :: msg
+      logical :: ok
+      if (tag == 'ph') then
+         call heston_prepare_fourier(chain, heston_sets('h1'), g, ok, msg, fs)
+      else
+         call logsv_prepare_fourier(chain, logsv_sets('alt'), g, ok, msg, fs)
+      end if
+      if (.not. ok) write (*, '(a)') 'preparation failed: '//msg
+   end subroutine prepare
 
    logical function has_key(key)
       character(len=*), intent(in) :: key

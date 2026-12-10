@@ -21,6 +21,7 @@ module stochvolmodels
    use svm_heston
    use svm_fourier_quadrature
    use svm_fourier_calibration
+   use svm_prepared_fourier
    use svm_logsv_sensitivities
    use svm_gmm
    implicit none

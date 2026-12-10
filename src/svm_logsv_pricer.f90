@@ -2,12 +2,11 @@
 !> option chains by the second-order affine expansion, densities, Monte Carlo pricing
 !> and calibration to implied volatilities.
 !>
-!> Translates the legacy (uniform Fourier grid) code path of
-!> stochvolmodels/pricers/logsv_pricer.py: LogSVPricer.price_chain, model_mc_price_chain,
-!> calibrate_model_params_to_chain, simulate_terminal_values, logsv_pdfs,
-!> logsv_chain_pricer, logsv_mc_chain_pricer(_fixed_randoms), v0_implied, set_vol_scaler.
-!> The adaptive "controlled Fourier" quadrature (fourier={} in Python) and the rough
-!> model are not translated.
+!> Translates stochvolmodels/pricers/logsv_pricer.py: LogSVPricer.price_chain,
+!> prepare_fourier, model_mc_price_chain, calibrate_model_params_to_chain,
+!> simulate_terminal_values, logsv_pdfs, logsv_chain_pricer, logsv_mc_chain_pricer
+!> (_fixed_randoms), v0_implied, set_vol_scaler, on the legacy uniform Fourier grid and
+!> with controlled quadrature (fourier={} in Python).
 !>
 !> Reference: A. Sepp and P. Rakhmonov (2024), IJTAF 26(8), 2450003.
 !> Original Python code Copyright (c) 2024 Artur Sepp, MIT License.
@@ -29,6 +28,7 @@ module svm_logsv_pricer
                                      quadrature_diagnostics_t, integrate_vanilla_chain
    use svm_fourier_calibration, only: fourier_model_t, fourier_calibration_t
    use svm_logsv_sensitivities, only: calibration_transform_jacobian
+   use svm_prepared_fourier, only: prepared_model_t, prepared_fourier_grid_t
    implicit none
    private
 
@@ -77,6 +77,17 @@ module svm_logsv_pricer
       procedure :: log_mgfs => logsv_transform_log_mgfs
    end type logsv_transform_t
 
+   !> LogSV hooks of a prepared grid: expansion coefficients A(T) with
+   !> log M = sum_k A_k (sigma0 - theta)^k
+   type, extends(prepared_model_t), public :: logsv_prepared_model_t
+      type(logsv_params_t) :: params
+      logical :: is_spot_measure = .true.
+      integer :: expansion_order = EXPANSION_SECOND
+   contains
+      procedure :: coefficients => logsv_prepared_coefficients
+      procedure :: state_basis => logsv_prepared_basis
+   end type logsv_prepared_model_t
+
    !> LogSV model for the controlled Fourier calibration: the codec of logsv_objective_t
    type, extends(fourier_model_t) :: logsv_fourier_model_t
       type(logsv_objective_t) :: codec
@@ -86,7 +97,7 @@ module svm_logsv_pricer
       procedure :: constraints => logsv_model_constraints
    end type logsv_fourier_model_t
 
-   public :: set_vol_scaler, v0_implied, logsv_controlled_chain_pricer
+   public :: set_vol_scaler, v0_implied, logsv_controlled_chain_pricer, logsv_prepare_fourier
    public :: logsv_chain_log_mgfs, logsv_chain_pricer, logsv_price_chain, logsv_price_slice, logsv_price_vanilla
    public :: logsv_compute_model_ivols_for_chain, logsv_pdfs
    public :: logsv_mc_chain_pricer, logsv_mc_chain_pricer_fixed_randoms, logsv_model_mc_price_chain
@@ -110,6 +121,70 @@ contains
       msg = ''
       if (.not. ok) msg = 'LogSV coefficient integration failed'
    end subroutine logsv_transform_log_mgfs
+
+   subroutine logsv_prepared_coefficients(self, phi, ttms, values, ok, msg)
+      class(logsv_prepared_model_t), intent(inout) :: self
+      complex(dp), intent(in) :: phi(:)
+      real(dp), intent(in) :: ttms(:)
+      complex(dp), allocatable, intent(out) :: values(:, :, :)
+      logical, intent(out) :: ok
+      character(len=:), allocatable, intent(out) :: msg
+      complex(dp), allocatable :: lm(:, :), z(:), c(:, :, :)
+      integer :: i
+      allocate (z(size(phi)))
+      z = (0.0_dp, 0.0_dp)
+      call logsv_chain_log_mgfs(self%params, ttms, phi, z, z, lm, self%expansion_order, self%is_spot_measure, &
+                                ok=ok, coefficients=c)
+      allocate (values(size(ttms), size(phi), size(c, 2)))
+      do i = 1, size(ttms)
+         values(i, :, :) = c(:, :, i)
+      end do
+      msg = ''
+      if (.not. ok) msg = 'LogSV coefficient integration failed'
+   end subroutine logsv_prepared_coefficients
+
+   !> powers of the initial volatility displacement y = sigma0 - theta (_state_basis)
+   subroutine logsv_prepared_basis(self, state, n_terms, basis, dbasis)
+      class(logsv_prepared_model_t), intent(in) :: self
+      real(dp), intent(in) :: state
+      integer, intent(in) :: n_terms
+      complex(dp), intent(out) :: basis(n_terms), dbasis(n_terms)
+      real(dp) :: y, y2
+      y = state - self%params%theta
+      y2 = y*y
+      if (n_terms == 3) then
+         basis = cmplx([1.0_dp, y, y2], 0.0_dp, dp)
+         dbasis = cmplx([0.0_dp, 1.0_dp, 2.0_dp*y], 0.0_dp, dp)
+      else if (n_terms == 5) then
+         basis = cmplx([1.0_dp, y, y2, y2*y, y2*y2], 0.0_dp, dp)
+         dbasis = cmplx([0.0_dp, 1.0_dp, 2.0_dp*y, 3.0_dp*y2, 4.0_dp*(y2*y)], 0.0_dp, dp)
+      else
+         error stop 'LogSV expansion requires three or five coefficients'
+      end if
+   end subroutine logsv_prepared_basis
+
+   !> reusable controlled grid for vanilla quotes at the chain expiries
+   !> (LogSVPricer.prepare_fourier): fixes the measure, expansion order and calendar
+   !> backbone; the saved coefficients price initial-volatility scenarios (state = sigma0)
+   !> and give the sigma0 sensitivity and forward delta and gamma
+   subroutine logsv_prepare_fourier(chain, params, grid, ok, msg, fourier, is_spot_measure, expansion_order)
+      type(option_chain_t), intent(in) :: chain
+      type(logsv_params_t), intent(in) :: params
+      type(prepared_fourier_grid_t), intent(out) :: grid
+      logical, intent(out) :: ok
+      character(len=:), allocatable, intent(out) :: msg
+      type(fourier_settings_t), intent(in), optional :: fourier
+      logical, intent(in), optional :: is_spot_measure
+      integer, intent(in), optional :: expansion_order
+      type(logsv_prepared_model_t) :: model
+      type(fourier_settings_t) :: controls
+      if (present(fourier)) controls = fourier
+      model%params = params
+      if (present(is_spot_measure)) model%is_spot_measure = is_spot_measure
+      if (present(expansion_order)) model%expansion_order = expansion_order
+      call grid%prepare(model, chain, model%is_spot_measure, controls, params%sigma0, &
+                        get_expansion_n(model%expansion_order), 9, ok, msg, nonnegative_state=.true.)
+   end subroutine logsv_prepare_fourier
 
    !> controlled Fourier prices of the chain on one adaptive grid shared by all expiries
    !> (logsv_chain_pricer with a fourier settings mapping)
@@ -214,7 +289,7 @@ contains
    !> Without a backbone coefficients are carried forward from the previous maturity;
    !> with loading changes each expiry is marched backward through them.
    subroutine logsv_chain_log_mgfs(params, ttms, phi_grid, psi_grid, theta_grid, log_mgfs, expansion_order, &
-                                   is_spot_measure, historical_backbone_order, ok)
+                                   is_spot_measure, historical_backbone_order, ok, coefficients)
       type(logsv_params_t), intent(in) :: params
       real(dp), intent(in) :: ttms(:)
       complex(dp), intent(in) :: phi_grid(:), psi_grid(:), theta_grid(:)
@@ -222,8 +297,10 @@ contains
       integer, intent(in), optional :: expansion_order
       logical, intent(in), optional :: is_spot_measure, historical_backbone_order
       logical, intent(out) :: ok
+      !> expansion coefficients A(T) per node, term and expiry (_chain_transforms with return_coefficients)
+      complex(dp), allocatable, intent(out), optional :: coefficients(:, :, :)
       real(dp), allocatable :: ends(:), etas(:)
-      complex(dp), allocatable :: state(:, :), values(:)
+      complex(dp), allocatable :: state(:, :), values(:), last(:, :)
       integer :: eo, it, n
       logical :: spot, hist, ok_i
       real(dp) :: previous, eta
@@ -235,6 +312,7 @@ contains
       n = size(phi_grid)
       call backbone_schedule(params, ttms(size(ttms):size(ttms)), ends, etas)
       allocate (log_mgfs(n, size(ttms)), state(n, get_expansion_n(eo)))
+      if (present(coefficients)) allocate (coefficients(n, get_expansion_n(eo), size(ttms)))
       state = (0.0_dp, 0.0_dp)
       previous = 0.0_dp
       do it = 1, size(ttms)
@@ -245,8 +323,10 @@ contains
                eta = etas(1)
             end if
             call solve(ttms(it) - previous, state, eta, values, ok_i)
+            if (present(coefficients)) coefficients(:, :, it) = state
          else
             call backward_transform(ttms(it), values, ok_i)
+            if (present(coefficients)) coefficients(:, :, it) = last
          end if
          ok = ok .and. ok_i
          log_mgfs(:, it) = values
@@ -283,6 +363,7 @@ contains
             ok_ = ok_ .and. okk
             right = left
          end do
+         call move_alloc(a, last)
       end subroutine backward_transform
    end subroutine logsv_chain_log_mgfs
 

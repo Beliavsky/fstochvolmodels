@@ -21,6 +21,7 @@ module svm_heston
    use svm_fourier_quadrature, only: chain_transform_t, fourier_settings_t, fourier_plan_t, &
                                      quadrature_diagnostics_t, integrate_vanilla_slice
    use svm_fourier_calibration, only: fourier_model_t, fourier_calibration_t
+   use svm_prepared_fourier, only: prepared_model_t, prepared_fourier_grid_t
    implicit none
    private
 
@@ -64,6 +65,14 @@ module svm_heston
       procedure :: constraints => heston_model_constraints
    end type heston_fourier_model_t
 
+   !> Heston hooks of a prepared grid: coefficients (A, B) with log M = A + B v0
+   type, extends(prepared_model_t), public :: heston_prepared_model_t
+      type(heston_params_t) :: params
+   contains
+      procedure :: coefficients => heston_prepared_coefficients
+      procedure :: state_basis => heston_prepared_basis
+   end type heston_prepared_model_t
+
    type, extends(objective_t) :: heston_objective_t
       type(option_chain_t) :: chain
       real(dp), allocatable :: market_vols(:), weights(:)
@@ -78,7 +87,8 @@ module svm_heston
    public :: simulate_heston_with_increments, simulate_heston_x_vol_terminal, heston_mc_chain_pricer
    public :: qe_m_step, heston_simulate_paths, heston_qe_m_chain_pricer
    public :: heston_calibrate_model_params_to_chain, heston_v0_implied
-   public :: heston_log_mgf_grid, heston_controlled_chain_pricer
+   public :: heston_log_mgf_grid, heston_affine_coefficients, heston_controlled_chain_pricer
+   public :: heston_prepare_fourier
 
 contains
 
@@ -576,7 +586,23 @@ contains
       complex(dp), intent(out) :: log_mgf(:)
       logical, intent(out) :: ok
       complex(dp), intent(in), optional :: psi_grid(:)
-      complex(dp), dimension(size(phi_grid)) :: psi, b0, b1, intercept, loading
+      complex(dp), dimension(size(phi_grid)) :: intercept, loading
+      call heston_affine_coefficients(params, ttm, phi_grid, intercept, loading, ok, psi_grid)
+      if (.not. ok) return
+      log_mgf = intercept + params%v0*loading
+      if (.not. all(is_finite(real(log_mgf))) .or. .not. all(is_finite(aimag(log_mgf)))) ok = .false.
+   end subroutine heston_log_mgf_grid
+
+   !> exact affine coefficients A, B in log M = A + B v0 (HestonModel._affine_coefficients);
+   !> ok = .false. if the fallback Riccati integration fails
+   subroutine heston_affine_coefficients(params, ttm, phi_grid, intercept, loading, ok, psi_grid)
+      type(heston_params_t), intent(in) :: params
+      real(dp), intent(in) :: ttm
+      complex(dp), intent(in) :: phi_grid(:)
+      complex(dp), intent(out) :: intercept(:), loading(:)
+      logical, intent(out) :: ok
+      complex(dp), intent(in), optional :: psi_grid(:)
+      complex(dp), dimension(size(phi_grid)) :: psi, b0, b1
       complex(dp) :: zeta, disc, plus_term, minus_term, denom, a_t(1), b_t(1), lm(1), y(2)
       real(dp) :: volvol2, kt, duration, drift_duration, diffusion_scale, drift_scale, denom_scale
       logical :: fallback, okr
@@ -586,10 +612,7 @@ contains
       psi = (0.0_dp, 0.0_dp)
       if (present(psi_grid)) psi = psi_grid
       intercept = (0.0_dp, 0.0_dp); loading = (0.0_dp, 0.0_dp)
-      if (ttm == 0.0_dp) then
-         log_mgf = (0.0_dp, 0.0_dp)
-         return
-      end if
+      if (ttm == 0.0_dp) return
       b0 = 0.5_dp*phi_grid*(phi_grid + 1.0_dp) - psi
       if (params%volvol == 0.0_dp) then
          kt = params%kappa*ttm
@@ -603,7 +626,8 @@ contains
          else
             drift_duration = ttm - duration
          end if
-         log_mgf = b0*(params%theta*drift_duration) + params%v0*b0*duration
+         intercept = b0*(params%theta*drift_duration)
+         loading = b0*duration
          return
       end if
       volvol2 = params%volvol**2
@@ -641,9 +665,7 @@ contains
          end if
          intercept(j) = y(1); loading(j) = y(2)
       end do
-      log_mgf = intercept + params%v0*loading
-      if (.not. all(is_finite(real(log_mgf))) .or. .not. all(is_finite(aimag(log_mgf)))) ok = .false.
-   end subroutine heston_log_mgf_grid
+   end subroutine heston_affine_coefficients
 
    !> batched log transforms for one or more expiries (rows), each from time zero
    subroutine heston_transform_log_mgfs(self, phi, values, ok, msg)
@@ -722,6 +744,53 @@ contains
       real(dp), allocatable :: c(:)
       c = [2.0_dp*vector(3)*vector(2) - vector(5)*vector(5)]
    end function heston_model_constraints
+
+   subroutine heston_prepared_coefficients(self, phi, ttms, values, ok, msg)
+      class(heston_prepared_model_t), intent(inout) :: self
+      complex(dp), intent(in) :: phi(:)
+      real(dp), intent(in) :: ttms(:)
+      complex(dp), allocatable, intent(out) :: values(:, :, :)
+      logical, intent(out) :: ok
+      character(len=:), allocatable, intent(out) :: msg
+      integer :: i
+      allocate (values(size(ttms), size(phi), 2))
+      msg = ''
+      do i = 1, size(ttms)
+         call heston_affine_coefficients(self%params, ttms(i), phi, values(i, :, 1), values(i, :, 2), ok)
+         if (.not. ok) then
+            msg = 'Heston transform is not finite on the requested grid'
+            return
+         end if
+      end do
+   end subroutine heston_prepared_coefficients
+
+   subroutine heston_prepared_basis(self, state, n_terms, basis, dbasis)
+      class(heston_prepared_model_t), intent(in) :: self
+      real(dp), intent(in) :: state
+      integer, intent(in) :: n_terms
+      complex(dp), intent(out) :: basis(n_terms), dbasis(n_terms)
+      basis = [cmplx(1.0_dp, 0.0_dp, dp), cmplx(state, 0.0_dp, dp)]
+      dbasis = [cmplx(0.0_dp, 0.0_dp, dp), cmplx(1.0_dp, 0.0_dp, dp)]
+   end subroutine heston_prepared_basis
+
+   !> reusable controlled grid for money-market European calls and puts
+   !> (HestonPricer.prepare_fourier): snapshots the dynamics; the saved affine coefficients
+   !> price initial-variance scenarios (state = v0) and give d premium/d v0 and forward greeks.
+   !> The default first panel is [0, 1] as for a fresh controlled Heston slice.
+   subroutine heston_prepare_fourier(chain, params, grid, ok, msg, fourier)
+      type(option_chain_t), intent(in) :: chain
+      type(heston_params_t), intent(in) :: params
+      type(prepared_fourier_grid_t), intent(out) :: grid
+      logical, intent(out) :: ok
+      character(len=:), allocatable, intent(out) :: msg
+      type(fourier_settings_t), intent(in), optional :: fourier
+      type(heston_prepared_model_t) :: model
+      type(fourier_settings_t) :: controls
+      if (present(fourier)) controls = fourier
+      if (controls%initial_cutoff < 0.0_dp) controls%initial_cutoff = 1.0_dp
+      model%params = params
+      call grid%prepare(model, chain, .true., controls, params%v0, 2, 1, ok, msg)
+   end subroutine heston_prepare_fourier
 
    !> crude short-maturity adjustment of v0
    pure real(dp) function heston_v0_implied(v0, volvol, ttm)
