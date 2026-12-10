@@ -45,6 +45,7 @@ module stochvolmodels
    use svm_rate_core
    use svm_factor_hjm
    use svm_rate_logsv
+   use svm_rate_chains
    use svm_pde_pricers
    use svm_logsv_sensitivities
    use svm_gmm

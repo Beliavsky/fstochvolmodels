@@ -21,6 +21,7 @@ SECTION is one of
     fitters     LSV projection, fixed point and parametric calibration, Dupire, market pipeline, sparse local vol
     rough       rough LogSV: classical PDE, history solver, multilevel, kernels, split-step simulation
     rates       factor HJM rates: curves, bases, measure transforms, affine expansion, DE pricers, Monte Carlo
+    rate_chains swaption and futures-option chains, chain pricers, fixed Monte Carlo helpers
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -1476,6 +1477,168 @@ def section_rates():
     put("rates_mc_heston", np.r_[xs[0], ys[0], is_[0]])
 
 
+def section_rate_chains():
+    from stochvolmodels.utils import rate_core as rc
+    from stochvolmodels.data.option_chain import SwOptionChain, FutOptionChain
+    from stochvolmodels.pricers.factor_hjm.rate_factor_basis import Cheyette1D, NelsonSiegel
+    from stochvolmodels.pricers.factor_hjm.rate_logsv_params import MultiFactRateLogSvParams, TermStructure
+    from stochvolmodels.pricers.factor_hjm import rate_logsv_pricer as rlp
+    from stochvolmodels.models.logsv.affine_expansion import ExpansionOrder
+
+    # swaption cube: 3 tenors x 2 expiries x 5 strikes
+    tenors = np.array([2.0, 5.0, 10.0]); ttms = np.array([1.0, 2.0])
+    fw = [np.array([0.040, 0.041]), np.array([0.042, 0.043]), np.array([0.044, 0.045])]
+    ks = [[f + np.linspace(-0.01, 0.01, 5) for f in fwt] for fwt in fw]
+    bid = [[0.009 + 0.001 * i + 0.0005 * j + 0.02 * (k - f) ** 2 * 100 for j, (k, f) in enumerate(zip(kt, fwt))]
+           for i, (kt, fwt) in enumerate(zip(ks, fw))]
+    ask = [[b + 0.0004 for b in bt] for bt in bid]
+    ch = SwOptionChain(ccy="USD", ttms=ttms, tenors=tenors, ttms_ids=np.array(["1y", "2y"]),
+                       tenors_ids=np.array(["2y", "5y", "10y"]), forwards=[f.copy() for f in fw],
+                       strikes_ttms=[[k.copy() for k in kt] for kt in ks], bid_ivs=bid, ask_ivs=ask)
+    mf = SwOptionChain.create_swaption_chain_MF(ccy="USD", tenors=tenors, tenors_ids=["2y", "5y", "10y"], ttms=ttms,
+                                                ttms_ids=["1y", "2y"], forwards=[f.copy() for f in fw],
+                                                strikes_ttms=[[k.copy() for k in kt] for kt in ks], ivs=bid, ticker="T")
+    put("chains_sw_mf", np.r_[np.concatenate(mf.forwards), np.concatenate([np.concatenate(k) for k in mf.strikes_ttms])])
+    r1 = ch.reduce_strikes(1)
+    put("chains_sw_reduce_strikes", np.r_[np.concatenate([np.concatenate(k) for k in r1.strikes_ttms]),
+                                          np.concatenate([np.concatenate(k) for k in r1.ask_ivs])])
+    r2 = ch.reduce_ttms(["2y"]).reduce_tenors(["5y", "10y"])
+    put("chains_sw_reduce", np.r_[r2.ttms, r2.tenors, np.concatenate(r2.forwards),
+                                  np.concatenate([np.concatenate(k) for k in r2.strikes_ttms])])
+    put("chains_sw_atm", np.concatenate(ch.get_chain_atm_vols()))
+    put("chains_sw_vegas", np.r_[np.concatenate([np.concatenate(v) for v in ch.get_chain_vegas()]),
+                                 np.concatenate([np.concatenate(v) for v in ch.get_chain_vegas(is_unit_ttm_vega=True)])])
+    prices = [[0.004 + 0.001 * i + 0.002 * j - 0.3 * (k - f) * (k > f) + 0.2 * (f - k) * (k <= f) for j, (k, f) in
+               enumerate(zip(kt, fwt))] for i, (kt, fwt) in enumerate(zip(ks, fw))]
+    prices = [[np.maximum(p_, 1e-4) for p_ in pt] for pt in prices]
+    put("chains_sw_model_ivols", np.nan_to_num(np.concatenate([np.concatenate(v) for v in
+                                                               ch.compute_model_ivols_from_chain_data(prices)]), nan=-1.0))
+    sl = SwOptionChain.get_slices_as_chain(ch, ["2y"])
+    put("chains_sw_slices", np.r_[sl.ttms, np.concatenate(sl.forwards)])
+    put("chains_pc_delta", SwOptionChain.remap_to_pc_delta(np.array([-0.9, -0.75, -0.5, -0.25, -0.1])))
+
+    # futures-option chain with open interest
+    fks = [np.array([0.03, 0.035, 0.04, 0.045, 0.05]), np.array([0.031, 0.036, 0.041, 0.046, 0.051])]
+    fc = FutOptionChain(ccy="USD", ttms=np.array([0.5, 1.0]), forwards=np.array([0.04, 0.041]), strikes_ttms=fks,
+                        ttms_ids=np.array(["6m", "1y"]), ivs_call_ttms=[np.array([0.012, 0.011, 0.010, 0.0105, 0.0112]),
+                                                                       np.array([0.013, 0.012, 0.0115, 0.0118, 0.0124])],
+                        ivs_put_ttms=[np.array([0.012, 0.011, 0.010, 0.0105, 0.0112]),
+                                      np.array([0.013, 0.012, 0.0115, 0.0118, 0.0124])],
+                        call_oi=[np.array([10.0, 50, 80, 30, 5]), np.array([20.0, 40, 90, 60, 1])],
+                        put_oi=[np.array([30.0, 20, 10, 5, 1]), np.array([5.0, 3, 7, 2, 4])])
+    ff = fc.filter_by_oi(3, True)
+    put("chains_fut_filter", np.r_[np.concatenate(ff.strikes_ttms), np.concatenate(ff.ivs_call_ttms)])
+    put("chains_fut_vegas", np.concatenate(fc.get_chain_vegas()))
+    fc2 = FutOptionChain(ccy="USD", ttms=fc.ttms, forwards=fc.forwards, strikes_ttms=fks, ttms_ids=fc.ttms_ids,
+                         ivs_call_ttms=fc.ivs_call_ttms, ivs_put_ttms=fc.ivs_put_ttms)
+    rr = fc2.reduce_ttms(["1y"])
+    put("chains_fut_reduce", np.r_[rr.ttms, rr.forwards, np.concatenate(rr.strikes_ttms)])
+
+    # chain pricers
+    def model_params(q=None):
+        times = np.array([0.0, 1.0, 2.0, 3.0, 5.0])
+        return MultiFactRateLogSvParams(sigma0=1.0, theta=1.0, kappa1=0.25, kappa2=0.5,
+                                        beta=TermStructure.create_multi_fact_from_vec(times, np.full(3, 0.2)),
+                                        volvol=TermStructure.create_from_scalar(times, 0.2), A=np.array([0.01, 0.01, 0.01]),
+                                        R=np.array([[1.0, 0.99, 0.97], [0.99, 1.0, 0.98], [0.97, 0.98, 1.0]]),
+                                        basis=NelsonSiegel(meanrev=0.55, key_terms=np.array([2.0, 5.0, 10.0])),
+                                        ccy="USD", vol_interpolation="BY_YIELD", q=q)
+    prm = model_params()
+    x0 = np.zeros((1, 3)); y0 = np.zeros((1, 8))
+    fws = [np.array([np.ravel(prm.basis.swap_rate(t=2.0, ts_sw=rc.get_default_swap_term_structure(2.0, t), x=x0, y=y0,
+                                                  ccy="USD")[0])[0]]) for t in (2.0, 5.0, 10.0)]
+    cube = SwOptionChain(ccy="USD", ttms=np.array([2.0]), tenors=np.array([2.0, 5.0, 10.0]), ttms_ids=np.array(["2y"]),
+                         tenors_ids=np.array(["2y", "5y", "10y"]), forwards=fws,
+                         strikes_ttms=[[f + np.array([-0.01, 0.0, 0.01])] for f in fws],
+                         bid_ivs=[[np.full(3, 0.009)] for _ in fws], ask_ivs=[[np.full(3, 0.011)] for _ in fws])
+    vols = rlp.RateLogSVPricer().price_chain(cube, prm, t_grid=rc.generate_ttms_grid(np.array([2.0])), idxs=slice(0, 1))
+    put("chains_sw_pricer", np.concatenate([np.asarray(v[0]) for v in vols]))
+    pq = model_params(q=1.0)
+    fut = FutOptionChain(ccy="USD", ttms=np.array([1.0]), forwards=np.array([0.045]),
+                         strikes_ttms=[np.array([0.035, 0.045, 0.055])], ttms_ids=np.array(["1y"]),
+                         ivs_call_ttms=[np.full(3, 0.01)], ivs_put_ttms=[np.full(3, 0.01)])
+    vols = rlp.RateFutLogSVPricer().price_chain(fut, pq, t_grid=rc.generate_ttms_grid(np.array([1.0])), idxs=slice(0, 1))
+    put("chains_fut_pricer", np.asarray(vols[0][0]))
+
+    # broken Python helpers, run with the same fixes patched in memory
+    tenor = 3.0
+    orig_sched = rlp.get_default_swap_term_structure
+    orig_term = rlp.calculate_swap_rate_terminal
+    orig_xvt = rlp.simulate_logsv_x_vol_terminal
+    orig_conv = rlp.futures_conv_adj
+    orig_fut = rlp.calc_futures_rate
+    basis = Cheyette1D(meanrev=0.03)
+    try:
+        rlp.get_default_swap_term_structure = lambda expiry, tenor_=tenor: orig_sched(expiry, tenor_)
+        s_ap = rlp.simulate_logsv_swap_approx_terminal(ttm=0.5, sigma0=np.array([1.0]), theta=1.0, kappa1=0.3, kappa2=0.4,
+                                                       ts=np.array([0.0, 1.0, 3.0]), axs=np.array([0.009, 0.011, 0.012]),
+                                                       betaxs=np.array([0.2, -0.1, 0.0]),
+                                                       volvolxs=np.array([0.3, 0.25, 0.25]), seed=9, nb_path=40)
+        put("chains_swap_approx", s_ap)
+        state = {}
+
+        def term_fixed(ttm, x0_, y0_, I0_):
+            return orig_term(ttm, x0_, y0_, I0_, orig_sched(ttm, tenor))
+
+        def xvt_fixed(ttm, x0, y0, I0, sigma0, theta, kappa1, kappa2, ts, axs, bxs, betaxs, volvolxs, lamda=None,
+                      nb_path=100000, seed=None, is_annuity_measure=False, **kw):
+            res = rlp.simulate_logsv_x_vol(ttms=np.array([ttm]), x0=x0.reshape(-1, 1), y0=y0.reshape(-1, 1), I0=I0,
+                                           sigma0=sigma0.reshape(-1, 1), theta=theta, kappa1=kappa1, kappa2=kappa2, ts=ts,
+                                           axs=axs, bxs=bxs, betaxs=betaxs, volvolxs=volvolxs, basis=basis,
+                                           ts_sw=orig_sched(ttm, tenor), ccy="USD", nb_path=nb_path, seed=seed,
+                                           is_annuity_measure=is_annuity_measure)
+            return res[0][-1].ravel(), res[1][-1].ravel(), res[2][-1].ravel(), None, res[4][-1].ravel()
+
+        rlp.calculate_swap_rate_terminal = term_fixed
+        rlp.simulate_logsv_x_vol_terminal = xvt_fixed
+        ttms_c = np.array([0.5, 1.0])
+        kss = [np.array([0.035, 0.04, 0.045]), np.array([0.035, 0.04, 0.045])]
+        typs = [np.array(["P", "C", "C"])] * 2
+        pr, sd = rlp.logsv_mc_chain_pricer(sigma0=1.0, theta=1.0, kappa1=0.3, kappa2=0.4, ts=np.array([0.0, 1.0, 3.0]),
+                                           axs=np.array([0.009, 0.011]), bxs=np.array([0.0, 0.1]), betaxs=np.array([0.2, -0.1]),
+                                           volvolxs=np.array([0.3, 0.25]), ttms=ttms_c, forwards=np.array([0.04, 0.04]),
+                                           strikes_ttms=kss, optiontypes_ttms=typs, nb_path=60, seed=4)
+        put("chains_mc_chain_exact", np.r_[np.concatenate(pr), np.concatenate(sd)])
+        pr, sd = rlp.logsv_mc_chain_pricer(sigma0=1.0, theta=1.0, kappa1=0.3, kappa2=0.4, ts=np.array([0.0, 1.0, 3.0]),
+                                           axs=np.array([0.009, 0.011, 0.012]), bxs=np.zeros(3),
+                                           betaxs=np.array([0.2, -0.1, 0.0]), volvolxs=np.array([0.3, 0.25, 0.25]),
+                                           ttms=ttms_c, forwards=np.array([0.04, 0.04]), strikes_ttms=kss,
+                                           optiontypes_ttms=typs, nb_path=60, seed=4, is_approx_dynamics=True)
+        put("chains_mc_chain_approx", np.r_[np.concatenate(pr), np.concatenate(sd)])
+        xs = np.random.RandomState(2).standard_normal(20) * 0.01
+        ys = np.abs(np.random.RandomState(3).standard_normal(20)) * 1e-4
+        is_ = np.random.RandomState(4).standard_normal(20) * 0.02
+        pr, sd = rlp.compute_mc_vars_payoff(1.0, xs, ys, is_, np.array([0.03, 0.04, 0.05]), np.array(["P", "C", "C"]),
+                                            is_annuity_measure=True)
+        put("chains_mc_vars_payoff", np.r_[pr, sd])
+
+        def conv_fixed(*args, **kw):
+            if kw:  # keyword calls (calc_futures_rate) are already correct
+                return orig_conv(*args, **kw)
+            t_start, basis_type, params, t0, Delta, expansion_order, dense_output, t_grid = args
+            return orig_conv(t_start, basis_type, params, t0, Delta, rlp.FutSettleType.EURODOLLAR, expansion_order,
+                             dense_output, t_grid)
+
+        def fut_fixed(ttm=None, **kw):
+            kw["x0"] = np.ravel(kw["x0"]); kw["y0"] = np.ravel(kw["y0"])
+            return orig_fut(settlement_type=rlp.FutSettleType.EURODOLLAR, **kw)
+
+        rlp.futures_conv_adj = conv_fixed
+        rlp.calc_futures_rate = fut_fixed
+        f2 = rlp.simulate_logsv_futures_MF2(prm, ttm=0.5, t_start=0.5, t_end=0.75, basis_type="NELSON-SIEGEL", nb_path=30,
+                                            seed=6)
+        put("chains_futures_mf2", np.ravel(f2))
+        f2 = rlp.simulate_logsv_futures_MF2(prm, ttm=0.5, t_start=0.5, t_end=0.75, basis_type="NELSON-SIEGEL", nb_path=30,
+                                            seed=6, f0=0.05)
+        put("chains_futures_mf2_f0", np.ravel(f2))
+    finally:
+        rlp.get_default_swap_term_structure = orig_sched
+        rlp.calculate_swap_rate_terminal = orig_term
+        rlp.simulate_logsv_x_vol_terminal = orig_xvt
+        rlp.futures_conv_adj = orig_conv
+        rlp.calc_futures_rate = orig_fut
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
@@ -1488,5 +1651,6 @@ if __name__ == "__main__":
          "solvers": section_solvers,
          "fitters": section_fitters,
          "rough": section_rough,
-         "rates": section_rates}[section]()
+         "rates": section_rates,
+         "rate_chains": section_rate_chains}[section]()
     print(f"wrote section {section} to {path}")

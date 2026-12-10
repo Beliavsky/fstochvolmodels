@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters,rough,rates}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters,rough,rates,rate_chains}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,7 +40,7 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(16) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(17) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
@@ -48,7 +48,7 @@ program test_python_reference
                                               'test/reference/python_regime.txt', 'test/reference/python_discrete.txt', &
                                               'test/reference/python_products.txt', 'test/reference/python_solvers.txt', &
                                               'test/reference/python_fitters.txt', 'test/reference/python_rough.txt', &
-                                              'test/reference/python_rates.txt']
+                                              'test/reference/python_rates.txt', 'test/reference/python_rate_chains.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -74,6 +74,7 @@ program test_python_reference
    call fitter_cases()
    call rough_cases()
    call rates_cases()
+   call rate_chain_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -2050,6 +2051,127 @@ contains
                                 is_heston=.true., is_annuity_measure=.true., seed=11)
       call compare('rates_mc_heston', [x1(:, 1), y1(:, 1), i1(:, 1)], 1e-10_dp, 1e-15_dp)
    end subroutine rates_cases
+
+   !> flatten a (tenor, expiry) cube of slices tenor-major
+   function cube_flat(v) result(f)
+      type(vec_t), intent(in) :: v(:, :)
+      real(dp), allocatable :: f(:)
+      integer :: i, j
+      allocate (f(0))
+      do i = 1, size(v, 1)
+         do j = 1, size(v, 2)
+            f = [f, v(i, j)%v]
+         end do
+      end do
+   end function cube_flat
+
+   !> swaption and futures-option chains, chain pricers and the fixed Monte Carlo helpers
+   subroutine rate_chain_cases()
+      real(dp), parameter :: tenors(3) = [2.0_dp, 5.0_dp, 10.0_dp], ttms(2) = [1.0_dp, 2.0_dp]
+      real(dp), parameter :: sts(3) = [0.0_dp, 1.0_dp, 3.0_dp]
+      type(sw_option_chain_t) :: ch, mf, r1, r2, sl, cube
+      type(fut_option_chain_t) :: fc, ff, fc2, rr, fut
+      type(mf_rate_logsv_params_t) :: prm, pq
+      type(vec_t) :: ks(3, 2), bid(3, 2), ask(3, 2), prices(3, 2), fks(2), ivc(2), coi(2), poi(2), kc(3, 1), bc(3, 1), ac(3, 1)
+      type(vec_t), allocatable :: vols(:), pr(:), sd(:), kk(:)
+      real(dp) :: fw(3, 2), fwc(3, 1), d(5), z1(1, 3), z2(1, 8), v0(1)
+      real(dp), allocatable :: v(:), fv(:), pv(:), sv(:), xs(:, :)
+      integer :: i, j
+      fw = reshape([0.040_dp, 0.042_dp, 0.044_dp, 0.041_dp, 0.043_dp, 0.045_dp], [3, 2])
+      do i = 1, 3
+         do j = 1, 2
+            ks(i, j)%v = fw(i, j) + linspace(-0.01_dp, 0.01_dp, 5)
+            bid(i, j)%v = 0.009_dp + 0.001_dp*(i - 1) + 0.0005_dp*(j - 1) + 0.02_dp*(ks(i, j)%v - fw(i, j))**2*100
+            ask(i, j)%v = bid(i, j)%v + 0.0004_dp
+            prices(i, j)%v = max(0.004_dp + 0.001_dp*(i - 1) + 0.002_dp*(j - 1) - &
+                                 0.3_dp*(ks(i, j)%v - fw(i, j))*merge(1.0_dp, 0.0_dp, ks(i, j)%v > fw(i, j)) + &
+                                 0.2_dp*(fw(i, j) - ks(i, j)%v)*merge(1.0_dp, 0.0_dp, ks(i, j)%v <= fw(i, j)), 1e-4_dp)
+         end do
+      end do
+      ch = new_sw_option_chain('USD', ttms, tenors, ['1y', '2y'], ['2y ', '5y ', '10y'], fw, ks, bid, ask)
+      mf = create_swaption_chain_mf('USD', tenors, ['2y ', '5y ', '10y'], ttms, ['1y', '2y'], fw, ks, bid, 'T')
+      call compare('chains_sw_mf', [c_order(mf%forwards), cube_flat(mf%strikes)], 1e-13_dp, 1e-15_dp)
+      r1 = ch%reduce_strikes(1)
+      call compare('chains_sw_reduce_strikes', [cube_flat(r1%strikes), cube_flat(r1%ask_ivs)], 1e-15_dp, 1e-17_dp)
+      r2 = ch%reduce_ttms(['2y'])
+      r2 = r2%reduce_tenors(['5y ', '10y'])
+      call compare('chains_sw_reduce', [r2%ttms, r2%tenors, c_order(r2%forwards), cube_flat(r2%strikes)], 1e-15_dp, 1e-17_dp)
+      call compare('chains_sw_atm', c_order(ch%atm_vols()), 1e-13_dp, 1e-16_dp)
+      call compare('chains_sw_vegas', [cube_flat(ch%vegas()), cube_flat(ch%vegas(.true.))], 1e-12_dp, 1e-15_dp)
+      v = cube_flat(ch%model_ivols(prices))
+      where (v /= v) v = -1.0_dp
+      call compare('chains_sw_model_ivols', v, 1e-10_dp, 1e-13_dp)
+      sl = ch%slices_as_chain(['2y'])
+      call compare('chains_sw_slices', [sl%ttms, c_order(sl%forwards)], 1e-15_dp, 1e-17_dp)
+      call compare('chains_pc_delta', remap_to_pc_delta([-0.9_dp, -0.75_dp, -0.5_dp, -0.25_dp, -0.1_dp]), 1e-15_dp, 1e-17_dp)
+
+      fks(1)%v = [0.03_dp, 0.035_dp, 0.04_dp, 0.045_dp, 0.05_dp]
+      fks(2)%v = [0.031_dp, 0.036_dp, 0.041_dp, 0.046_dp, 0.051_dp]
+      ivc(1)%v = [0.012_dp, 0.011_dp, 0.010_dp, 0.0105_dp, 0.0112_dp]
+      ivc(2)%v = [0.013_dp, 0.012_dp, 0.0115_dp, 0.0118_dp, 0.0124_dp]
+      coi(1)%v = [10.0_dp, 50.0_dp, 80.0_dp, 30.0_dp, 5.0_dp]
+      coi(2)%v = [20.0_dp, 40.0_dp, 90.0_dp, 60.0_dp, 1.0_dp]
+      poi(1)%v = [30.0_dp, 20.0_dp, 10.0_dp, 5.0_dp, 1.0_dp]
+      poi(2)%v = [5.0_dp, 3.0_dp, 7.0_dp, 2.0_dp, 4.0_dp]
+      fc = new_fut_option_chain('USD', [0.5_dp, 1.0_dp], [0.04_dp, 0.041_dp], fks, ['6m', '1y'], ivc, ivc, call_oi=coi, &
+                                put_oi=poi)
+      ff = fc%filter_by_oi(3, .true.)
+      call compare('chains_fut_filter', [ff%strikes(1)%v, ff%strikes(2)%v, ff%ivs_call(1)%v, ff%ivs_call(2)%v], &
+                   1e-15_dp, 1e-17_dp)
+      kk = fc%vegas()
+      call compare('chains_fut_vegas', [kk(1)%v, kk(2)%v], 1e-12_dp, 1e-15_dp)
+      fc2 = new_fut_option_chain('USD', [0.5_dp, 1.0_dp], [0.04_dp, 0.041_dp], fks, ['6m', '1y'], ivc, ivc)
+      rr = fc2%reduce_ttms(['1y'])
+      call compare('chains_fut_reduce', [rr%ttms, rr%forwards, rr%strikes(1)%v], 1e-15_dp, 1e-17_dp)
+
+      ! chain pricers
+      prm = rates_model(1.0_dp)
+      z1 = 0.0_dp
+      z2 = 0.0_dp
+      do i = 1, 3
+         call prm%basis%swap_rate(2.0_dp, default_swap_term_structure(2.0_dp, tenors(i)), z1, z2, 'USD', v0)
+         fwc(i, 1) = v0(1)
+         kc(i, 1)%v = v0(1) + [-0.01_dp, 0.0_dp, 0.01_dp]
+         bc(i, 1)%v = [0.009_dp, 0.009_dp, 0.009_dp]
+         ac(i, 1)%v = [0.011_dp, 0.011_dp, 0.011_dp]
+      end do
+      cube = new_sw_option_chain('USD', [2.0_dp], tenors, ['2y'], ['2y ', '5y ', '10y'], fwc, kc, bc, ac)
+      call rate_logsv_price_chain(cube, prm, generate_ttms_grid([2.0_dp]), 1, vols)
+      call compare('chains_sw_pricer', flatten(vols), 1e-8_dp, 1e-12_dp)
+      pq = rates_model(1.0_dp, 1.0_dp)
+      fks(1)%v = [0.035_dp, 0.045_dp, 0.055_dp]
+      ivc(1)%v = [0.01_dp, 0.01_dp, 0.01_dp]
+      fut = new_fut_option_chain('USD', [1.0_dp], [0.045_dp], fks(1:1), ['1y'], ivc(1:1), ivc(1:1))
+      call rate_fut_logsv_price_chain(fut, pq, generate_ttms_grid([1.0_dp]), 1, fv)
+      call compare('chains_fut_pricer', fv, 1e-8_dp, 1e-12_dp)
+
+      ! fixed Monte Carlo helpers
+      call compare('chains_swap_approx', simulate_logsv_swap_approx_terminal(0.5_dp, 1.0_dp, 1.0_dp, 0.3_dp, 0.4_dp, sts, &
+                   [0.009_dp, 0.011_dp, 0.012_dp], [0.2_dp, -0.1_dp, 0.0_dp], [0.3_dp, 0.25_dp, 0.25_dp], 3.0_dp, 40, seed=9), &
+                   1e-11_dp, 1e-15_dp)
+      if (allocated(kk)) deallocate (kk)
+      allocate (kk(2))
+      kk(1)%v = [0.035_dp, 0.04_dp, 0.045_dp]
+      kk(2)%v = [0.035_dp, 0.04_dp, 0.045_dp]
+      call rate_logsv_mc_chain_pricer(1.0_dp, 1.0_dp, 0.3_dp, 0.4_dp, sts, [0.009_dp, 0.011_dp], [0.0_dp, 0.1_dp], [0.2_dp, -0.1_dp], &
+                                 [0.3_dp, 0.25_dp], [0.5_dp, 1.0_dp], kk, ['P', 'C', 'C'], 3.0_dp, cheyette1d(0.03_dp), 'USD', &
+                                 60, pr, sd, seed=4)
+      call compare('chains_mc_chain_exact', [flatten(pr), flatten(sd)], 1e-10_dp, 1e-15_dp)
+      call rate_logsv_mc_chain_pricer(1.0_dp, 1.0_dp, 0.3_dp, 0.4_dp, sts, [0.009_dp, 0.011_dp, 0.012_dp], [0.0_dp, 0.0_dp, 0.0_dp], &
+                                 [0.2_dp, -0.1_dp, 0.0_dp], [0.3_dp, 0.25_dp, 0.25_dp], [0.5_dp, 1.0_dp], kk, ['P', 'C', 'C'], &
+                                 3.0_dp, cheyette1d(0.03_dp), 'USD', 60, pr, sd, is_approx_dynamics=.true., seed=4)
+      call compare('chains_mc_chain_approx', [flatten(pr), flatten(sd)], 1e-10_dp, 1e-15_dp)
+      allocate (pv(3), sv(3))
+      xs = reshape([reshape(rs_normals(2, 1, 20), [20])*0.01_dp, abs(reshape(rs_normals(3, 1, 20), [20]))*1e-4_dp, &
+                    reshape(rs_normals(4, 1, 20), [20])*0.02_dp], [20, 3])
+      call rate_compute_mc_vars_payoff(1.0_dp, xs(:, 1), xs(:, 2), xs(:, 3), default_swap_term_structure(1.0_dp, 3.0_dp), &
+                                  [0.03_dp, 0.04_dp, 0.05_dp], ['P', 'C', 'C'], pv, sv, .true.)
+      call compare('chains_mc_vars_payoff', [pv, sv], 1e-12_dp, 1e-16_dp)
+      call compare('chains_futures_mf2', simulate_logsv_futures_mf2(prm, 0.5_dp, 0.5_dp, 0.75_dp, 30, seed=6), 1e-9_dp, 1e-14_dp)
+      call compare('chains_futures_mf2_f0', simulate_logsv_futures_mf2(prm, 0.5_dp, 0.5_dp, 0.75_dp, 30, f0=0.05_dp, seed=6), &
+                   1e-9_dp, 1e-14_dp)
+      if (.false.) d = 0.0_dp
+   end subroutine rate_chain_cases
 
    function sort_abs(x) result(y)
       real(dp), intent(in) :: x(:)

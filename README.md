@@ -132,6 +132,7 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_rate_core` | `utils/rate_core.py`, `pricers/factor_hjm/{rate_evaluate,rate_logsv_ivols,double_exp_pricer}.py` and the normal implied vol of `vanilla_option_pricers`: curves, Hull-White helpers, normal and SABR-type vols, the double-exponential pricer |
 | `svm_factor_hjm` | `pricers/factor_hjm/{rate_factor_basis,rate_logsv_params}.py`: Cheyette, Nelson-Siegel and piecewise-exponential bases, single- and multi-factor parameters, annuity and T-forward measure transforms |
 | `svm_rate_logsv` | `pricers/factor_hjm/{rate_affine_expansion,rate_logsv_pricer,factor_hjm_pricer}.py`: MGF affine expansion, futures convexity, swaption and futures-option pricers, Monte Carlo |
+| `svm_rate_chains` | `SwOptionChain` and `FutOptionChain` of `data/option_chain.py`, `RateLogSVPricer` and `RateFutLogSVPricer`, and the remaining Monte Carlo helpers of `rate_logsv_pricer.py` |
 | `svm_lsv` | `models/lsv/{model,propagation,simulation}.py`, `pricers/lsv_mc_pricer.py`: leverage surfaces, backbone, fixed log-forward jumps, PDE propagation and Monte Carlo |
 | `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surfaces, parametric formulas and coefficients) |
 | `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
@@ -204,8 +205,13 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   the swaption and futures-option smiles and the seeded Monte Carlo simulations agree with
   Python to between 1e-16 and 1e-12. The not-a-knot spline stands in for `splrep`/`splev`; the
   SABR-type fit uses projected Levenberg-Marquardt instead of `curve_fit` and agrees to 6e-6.
-  Python paths that raise as written (`simulate_logsv_futures_MF2`, `logsv_mc_chain_pricer`,
-  `simulate_logsv_swap_approx_terminal`, `compute_mc_vars_payoff`) are not translated.
+  The swaption-cube and futures-option chains and their chain pricers agree to 2e-13. Four
+  Python helpers raise as written and are translated with the evident fix, each documented at
+  the routine: `simulate_logsv_swap_approx_terminal` (missing swap tenor), `compute_mc_vars_payoff`
+  and `calculate_swap_rate_terminal` (missing schedule), `logsv_mc_chain_pricer` (stale simulation
+  call; `rate_logsv_mc_chain_pricer` here) and `simulate_logsv_futures_MF2` (misordered arguments).
+  Their references come from the Python code with the same fixes patched in memory, and agree to
+  1e-14.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -219,7 +225,7 @@ kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the
 calibration modes, LSV Monte Carlo against the LSV PDE, a Hawkes calibration, regime-switching Monte Carlo against Fourier, and the documented factor HJM
 swaption smiles and annuity-measure bound.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers|fitters|rough|rates} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers|fitters|rough|rates|rate_chains} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
