@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters,rough,rates,rate_chains}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters,rough,rates,rate_chains,estimation}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,7 +40,7 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(17) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(18) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
@@ -48,7 +48,8 @@ program test_python_reference
                                               'test/reference/python_regime.txt', 'test/reference/python_discrete.txt', &
                                               'test/reference/python_products.txt', 'test/reference/python_solvers.txt', &
                                               'test/reference/python_fitters.txt', 'test/reference/python_rough.txt', &
-                                              'test/reference/python_rates.txt', 'test/reference/python_rate_chains.txt']
+                                              'test/reference/python_rates.txt', 'test/reference/python_rate_chains.txt', &
+                                              'test/reference/python_estimation.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -75,6 +76,7 @@ program test_python_reference
    call rough_cases()
    call rates_cases()
    call rate_chain_cases()
+   call estimation_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -2172,6 +2174,186 @@ contains
                    1e-9_dp, 1e-14_dp)
       if (.false.) d = 0.0_dp
    end subroutine rate_chain_cases
+
+   !> NaN -> -1, as the generator writes missing values
+   elemental function nan_m1(x) result(y)
+      real(dp), intent(in) :: x
+      real(dp) :: y
+      y = merge(-1.0_dp, x, is_nan(x))
+   end function nan_m1
+
+   !> reference values used as inputs; empty when absent
+   function ref_input(key) result(vals)
+      character(len=*), intent(in) :: key
+      real(dp), allocatable :: vals(:)
+      logical :: found
+      call get_ref(key, vals, found)
+      if (.not. found) allocate (vals(0))
+   end function ref_input
+
+   subroutine check_true(key, ok)
+      character(len=*), intent(in) :: key
+      logical, intent(in) :: ok
+      if (ok) then
+         n_pass = n_pass + 1
+         write (*, '(a,a)') 'PASS ', key
+      else
+         n_fail = n_fail + 1
+         write (*, '(a,a)') 'FAIL ', key
+      end if
+   end subroutine check_true
+
+   subroutine estimation_cases()
+      character(len=*), parameter :: hfk(4) = [character(len=5) :: 'open', 'high', 'low', 'close']
+      character(len=*), parameter :: wf_keys(6) = [character(len=16) :: 'est_wf_mean', 'est_wf_pers', &
+                                                  'est_wf_ewma_w80', 'est_wf_har', 'est_wf_har_w100', 'est_wf_nnls']
+      integer, parameter :: wf_case(6) = [1, 2, 3, 4, 4, 5], wf_window(6) = [0, 0, 80, 0, 100, 0]
+      integer, parameter :: models(5) = [VF_EXPANDING_MEAN, VF_PERSISTENCE, VF_EWMA, VF_HAR, VF_POOLED_OHLC_NNLS]
+      character(len=*), parameter :: fit_keys(5) = [character(len=4) :: 'mean', 'pers', 'ewma', 'har', 'nnls']
+      real(dp), allocatable :: o(:), hi(:), lo(:), c(:), v4(:, :), vols(:), fvol(:, :), fvar(:, :), adj(:), pv(:)
+      real(dp), allocatable :: tvol(:), tvar(:), pred(:), pvar(:), pvol(:), x(:), hb(:, :), hc(:, :)
+      real(dp), allocatable :: tgt(:), feats(:, :)
+      character(len=vol_name_len), allocatable :: vnames(:), fnv(:), fnr(:), two(:)
+      integer, allocatable :: labels(:), db(:), dc(:)
+      type(vol_forecast_config_t) :: cfg(5)
+      type(vol_forecast_fit_t) :: fit
+      type(vol_forecast_result_t) :: res(6)
+      type(vol_forecast_evaluation_t) :: ev
+      type(vol_forecast_comparison_t) :: cp
+      type(forecast_horizon_t) :: h5
+      real(dp) :: af(14)
+      integer :: i, j, k, n
+      logical :: known
+      o = ref_input('est_in_open')
+      if (size(o) == 0) then
+         n_skip = n_skip + 1
+         write (*, '(a)') 'SKIP estimation'
+         return
+      end if
+      hi = ref_input('est_in_high')
+      lo = ref_input('est_in_low')
+      c = ref_input('est_in_close')
+      n = size(o)
+      v4 = estimate_ohlc_variances(o, hi, lo, c, names=vnames)
+      call compare('est_ohlc_variances', nan_m1(reshape(v4, [size(v4)])), 1e-13_dp, 1e-18_dp)
+      call check_true('est_ohlc_names', all(vnames == [character(len=vol_name_len) :: 'parkinson', 'garman_klass', &
+                                                      'rogers_satchell', 'close_to_close']))
+      x = reshape(estimate_ohlc_variances(o(:1), hi(:1), lo(:1), c(:1)), [4])
+      call compare('est_ohlc_short', nan_m1(x), 0.0_dp, 1e-15_dp)
+
+      ! intraday bars aggregated per date
+      allocate (hb(48, 4), hc(64, 4))
+      do k = 1, 4
+         hb(:, k) = ref_input('est_hf_b_'//trim(hfk(k)))
+         hc(:, k) = ref_input('est_hf_c_'//trim(hfk(k)))
+      end do
+      db = nint(ref_input('est_hf_b_bardates'))
+      dc = nint(ref_input('est_hf_c_bardates'))
+      call estimate_hf_ohlc_vol(hb(:, 1), hb(:, 2), hb(:, 3), hb(:, 4), vols, labels, dates=db)
+      call compare('est_hf_b', nan_m1(vols), 1e-13_dp, 1e-16_dp)
+      call compare('est_hf_b_dates', real(labels, dp), 0.0_dp, 0.5_dp)
+      call estimate_hf_ohlc_vol(hb(:, 1), hb(:, 2), hb(:, 3), hb(:, 4), vols, labels, OHLC_GARMAN_KLASS, 100.0_dp, db)
+      call compare('est_hf_gk', nan_m1(vols), 1e-13_dp, 1e-16_dp)
+      call estimate_hf_ohlc_vol(hc(:, 1), hc(:, 2), hc(:, 3), hc(:, 4), vols, labels, OHLC_ROGERS_SATCHELL, &
+                                2016.0_dp, dc, aggregate=.false., exclude_weekends=.true.)
+      call compare('est_hf_rs_noagg', nan_m1(vols), 1e-13_dp, 1e-16_dp)
+      call estimate_hf_ohlc_vol(hc(:, 1), hc(:, 2), hc(:, 3), hc(:, 4), vols, labels, OHLC_CLOSE_TO_CLOSE, &
+                                365.0_dp, dc, exclude_weekends=.true.)
+      call compare('est_hf_c2c_d', nan_m1(vols), 1e-13_dp, 1e-16_dp)
+      call compare('est_hf_c2c_d_dates', real(labels, dp), 0.0_dp, 0.5_dp)
+      af = [ohlc_annualization_factor('B'), ohlc_annualization_factor('D'), ohlc_annualization_factor('W-FRI'), &
+            ohlc_annualization_factor('ME'), ohlc_annualization_factor('2B'), ohlc_annualization_factor('15MIN'), &
+            ohlc_annualization_factor('H'), ohlc_annualization_factor('QS'), ohlc_annualization_factor('ys'), &
+            ohlc_annualization_factor('C'), ohlc_annualization_factor('XYZ', known), ohlc_annualization_factor('3'), &
+            ohlc_annualization_factor('W-'), ohlc_annualization_factor('')]
+      call compare('est_annualization', af, 1e-15_dp, 0.0_dp)
+      call check_true('est_annualization_unknown', .not. known)
+
+      ! forward targets
+      pv = v4(:, 1)
+      h5 = forecast_horizon_t('1w', 5)
+      call compare('est_target_var', nan_m1(make_forward_variance_target(pv, h5, 252.0_dp)), 1e-13_dp, 1e-18_dp)
+      call compare('est_target_vol', nan_m1(make_forward_volatility_target(pv, forecast_horizon_t('3d', 3), &
+                                                                           365.0_dp)), 1e-13_dp, 1e-18_dp)
+
+      ! features
+      two = [character(len=vol_name_len) :: 'parkinson', 'rogers_satchell']
+      allocate (adj(n))
+      adj(1) = nan()
+      adj(2:) = log(c(2:)) - log(c(:n - 1))
+      call build_volatility_features(v4(:, [1, 3]), two, fvol, fnv, adj, windows=[1, 5, 21], lags=[1, 2])
+      call compare('est_features_vol', nan_m1(reshape(fvol, [size(fvol)])), 1e-12_dp, 1e-16_dp)
+      call build_volatility_features(v4(:, [1, 3]), two, fvar, fnr, windows=[5, 1, 10], lags=[integer ::], &
+                                     annualization_factor=260.0_dp, feature_space=SPACE_VARIANCE)
+      call compare('est_features_var', nan_m1(reshape(fvar, [size(fvar)])), 1e-12_dp, 1e-18_dp)
+      call check_true('est_feature_names', size(fnv) == 15 .and. fnv(5) == 'parkinson_lwma5_vol' .and. &
+                      fnv(9) == 'rogers_satchell_lag1_vol' .and. fnv(15) == 'downside_return_current_vol' .and. &
+                      size(fnr) == 10 .and. fnr(4) == 'parkinson_mean10_var' .and. fnr(10) == 'rogers_satchell_lwma10_var')
+
+      ! fits on the first 250 rows and predictions on rows 261..300
+      tvol = make_forward_volatility_target(pv, h5, 252.0_dp)
+      tvar = make_forward_variance_target(pv, h5, 252.0_dp)
+      cfg(1) = vol_forecast_config()
+      cfg(2) = vol_forecast_config(feature_columns(fnv, ['parkinson_mean5_vol']))
+      cfg(3) = vol_forecast_config(feature_columns(fnv, ['parkinson_current_vol']), ewma_decay=0.9_dp)
+      cfg(4) = vol_forecast_config(feature_columns(fnr, [character(len=vol_name_len) :: 'parkinson_current_var', &
+                                   'parkinson_mean5_var', 'parkinson_mean10_var']), SPACE_VARIANCE)
+      cfg(5) = vol_forecast_config(feature_columns(fnv, [character(len=vol_name_len) :: 'parkinson_current_vol', &
+                                   'parkinson_lwma5_vol', 'rogers_satchell_mean21_vol', 'downside_return_current_vol', &
+                                   'parkinson_lag2_vol']))
+      do i = 1, 5
+         if (i == 4) then
+            feats = fvar
+            tgt = tvar
+         else
+            feats = fvol
+            tgt = tvol
+         end if
+         fit = fit_volatility_forecaster(feats(:250, :), tgt(:250), models(i), cfg(i))
+         call compare('est_fit_'//trim(fit_keys(i)), nan_m1([fit%intercept, fit%coefficients, &
+                      fit%residual_sum_squares, real([fit%n_obs, fit%training_start, fit%training_end], dp), &
+                      merge(fit%ewma_state, nan(), fit%has_ewma_state)]), 1e-10_dp, 1e-14_dp)
+         pred = predict_volatility_forecaster(fit, feats(261:300, :), 261)
+         call forecast_var_vol(pred, cfg(i)%space, pvar, pvol)
+         call compare('est_pred_'//trim(fit_keys(i)), [pvar, pvol], 1e-10_dp, 1e-14_dp)
+      end do
+
+      ! walk-forward forecasts, their losses and comparisons with the expanding mean
+      do k = 1, 6
+         i = wf_case(k)
+         if (i == 4) then
+            feats = fvar
+         else
+            feats = fvol
+         end if
+         res(k) = walk_forward_volatility_forecast(feats, pv, h5, models(i), cfg(i), 252.0_dp, 60, 20, wf_window(k))
+         call compare(trim(wf_keys(k))//'_pred', nan_m1([res(k)%predicted_variances, res(k)%predicted_volatilities]), &
+                      1e-10_dp, 1e-14_dp)
+         call compare(trim(wf_keys(k))//'_real', nan_m1([res(k)%realized_variances, res(k)%realized_volatilities]), &
+                      1e-13_dp, 1e-18_dp)
+         call compare(trim(wf_keys(k))//'_meta', real([res(k)%refit_ids, res(k)%training_starts, res(k)%training_ends, &
+                      res(k)%training_n_obs, res(k)%target_starts, res(k)%target_ends], dp), 0.0_dp, 0.5_dp)
+         call compare(trim(wf_keys(k))//'_refits', real(res(k)%refit_origins, dp), 0.0_dp, 0.5_dp)
+         x = [real(dp) ::]
+         do j = 1, size(res(k)%fits)
+            associate (f => res(k)%fits(j))
+               x = [x, f%intercept, f%coefficients, f%residual_sum_squares, real(f%n_obs, dp), &
+                    merge(f%ewma_state, -1.0_dp, f%has_ewma_state)]
+            end associate
+         end do
+         call compare(trim(wf_keys(k))//'_fits', x, 1e-10_dp, 1e-14_dp)
+
+         ev = evaluate_volatility_forecast(res(k))
+         call compare(trim(wf_keys(k))//'_eval', [real(ev%n_obs, dp), ev%volatility_rmse, ev%volatility_mae, &
+                      ev%volatility_bias, ev%variance_mse, ev%variance_qlike], 1e-10_dp, 1e-15_dp)
+      end do
+      do k = 2, 6
+         if (k == 5) cycle
+         cp = compare_volatility_forecasts(res(k), res(1), 1e-6_dp)
+         call compare(trim(wf_keys(k))//'_cmp', [real(cp%n_obs, dp), cp%volatility_rmse_gain, cp%volatility_mae_gain, &
+                      cp%absolute_volatility_bias_gain, cp%variance_mse_gain, cp%variance_qlike_gain], 1e-9_dp, 1e-14_dp)
+      end do
+   end subroutine estimation_cases
 
    function sort_abs(x) result(y)
       real(dp), intent(in) :: x(:)

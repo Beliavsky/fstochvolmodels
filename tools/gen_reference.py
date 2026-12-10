@@ -22,6 +22,7 @@ SECTION is one of
     rough       rough LogSV: classical PDE, history solver, multilevel, kernels, split-step simulation
     rates       factor HJM rates: curves, bases, measure transforms, affine expansion, DE pricers, Monte Carlo
     rate_chains swaption and futures-option chains, chain pricers, fixed Monte Carlo helpers
+    estimation  OHLC variance estimators, forward targets, features, forecast models, walk-forward
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -1639,6 +1640,149 @@ def section_rate_chains():
         rlp.calc_futures_rate = orig_fut
 
 
+def nan_to(x, fill=-1.0):
+    x = np.asarray(x, dtype=float).copy()
+    x[np.isnan(x)] = fill
+    return x
+
+
+def est_positions(index, stamps):
+    """1-based positions of timestamps in index, 0 for None."""
+    return [0 if t is None else int(index.get_loc(t)) + 1 for t in stamps]
+
+
+def section_estimation():
+    import warnings
+    from stochvolmodels.estimation import (
+        OhlcEstimatorType as OT, estimate_ohlc_variances, estimate_hf_ohlc_vol,
+        make_forward_variance_target, make_forward_volatility_target, build_volatility_features,
+        ForecastHorizon, VolatilityForecastModel as VM, VolForecastConfig, fit_volatility_forecaster,
+        predict_volatility_forecaster, walk_forward_volatility_forecast, evaluate_volatility_forecast,
+        compare_volatility_forecasts,
+    )
+    from stochvolmodels.estimation.ohlc import _annualization_factor
+
+    # synthetic daily OHLC bars with stochastic volatility and two missing bars
+    rng = np.random.RandomState(11)
+    n = 320
+    idx = pd.bdate_range("2021-01-04", periods=n)
+    logsig = np.log(0.012) + np.zeros(n)
+    for i in range(1, n):
+        logsig[i] = np.log(0.012) + 0.95 * (logsig[i - 1] - np.log(0.012)) + 0.15 * rng.randn()
+    sig = np.exp(logsig)
+    ret = sig * rng.randn(n)
+    close = 100.0 * np.exp(np.cumsum(ret))
+    open_ = np.concatenate(([100.0], close[:-1])) * np.exp(0.2 * sig * rng.randn(n))
+    high = np.maximum(open_, close) * np.exp(np.abs(rng.randn(n)) * sig * 0.6)
+    low = np.minimum(open_, close) * np.exp(-np.abs(rng.randn(n)) * sig * 0.6)
+    for a in (open_, high, low, close):
+        a[[100, 101]] = np.nan
+    df = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close}, index=idx)
+    for k, a in (("open", open_), ("high", high), ("low", low), ("close", close)):
+        put(f"est_in_{k}", a)
+
+    var4 = estimate_ohlc_variances(df)
+    put("est_ohlc_variances", nan_to(var4.to_numpy().ravel(order="F")))
+    put("est_ohlc_short", nan_to(estimate_ohlc_variances(df.iloc[:1]).to_numpy().ravel(order="F")))
+
+    # intraday bars: eight hourly bars on each of six weekdays, then on eight calendar days
+    hrng = np.random.RandomState(5)
+
+    def hourly(days):
+        stamps = [d + pd.Timedelta(hours=9 + h) for d in days for h in range(8)]
+        m = len(stamps)
+        c = 50.0 * np.exp(np.cumsum(0.003 * hrng.randn(m)))
+        o = np.concatenate(([50.0], c[:-1]))
+        hi = np.maximum(o, c) * np.exp(0.002 * np.abs(hrng.randn(m)))
+        lo = np.minimum(o, c) * np.exp(-0.002 * np.abs(hrng.randn(m)))
+        return pd.DataFrame({"open": o, "high": hi, "low": lo, "close": c}, index=pd.DatetimeIndex(stamps))
+
+    hb = hourly(pd.bdate_range("2021-03-01", periods=6))
+    hc = hourly(pd.date_range("2021-03-04", periods=8))
+    for name, h in (("b", hb), ("c", hc)):
+        for k in ("open", "high", "low", "close"):
+            put(f"est_hf_{name}_{k}", h[k].to_numpy())
+        put(f"est_hf_{name}_bardates", [int(t.strftime("%Y%m%d")) for t in h.index])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        v1 = estimate_hf_ohlc_vol(hb)
+        v2 = estimate_hf_ohlc_vol(hb, OT.GARMAN_KLASS, annualization_factor=100.0)
+        v3 = estimate_hf_ohlc_vol(hc, OT.ROGERS_SATCHELL, annualization_factor=2016.0, agg_freq=None,
+                                  is_exclude_weekends=True)
+        v4 = estimate_hf_ohlc_vol(hc, OT.CLOSE_TO_CLOSE, agg_freq="D", annualization_factor=365.0,
+                                  is_exclude_weekends=True)
+        put("est_hf_b", nan_to(v1.to_numpy()))
+        put("est_hf_b_dates", [int(t.strftime("%Y%m%d")) for t in v1.index])
+        put("est_hf_gk", nan_to(v2.to_numpy()))
+        put("est_hf_rs_noagg", nan_to(v3.to_numpy()))
+        put("est_hf_c2c_d", nan_to(v4.to_numpy()))
+        put("est_hf_c2c_d_dates", [int(t.strftime("%Y%m%d")) for t in v4.index])
+        freqs = ["B", "D", "W-FRI", "ME", "2B", "15MIN", "H", "QS", "ys", "C", "XYZ", "3", "W-", ""]
+        put("est_annualization", [_annualization_factor(f if f else None) for f in freqs])
+
+    pv = var4["parkinson"]
+    h5 = ForecastHorizon("1w", 5)
+    put("est_target_var", nan_to(make_forward_variance_target(pv, h5, 252.0).to_numpy()))
+    put("est_target_vol", nan_to(make_forward_volatility_target(pv, ForecastHorizon("3d", 3), 365.0).to_numpy()))
+
+    two = var4[["parkinson", "rogers_satchell"]]
+    adj = np.log(df["close"]).diff()
+    fvol = build_volatility_features(two, adj, windows=(1, 5, 21), lags=(1, 2))
+    fvar = build_volatility_features(two, None, windows=(5, 1, 10), lags=(), annualization_factor=260.0,
+                                     feature_space="variance")
+    put("est_features_vol", nan_to(fvol.to_numpy().ravel(order="F")))
+    put("est_features_var", nan_to(fvar.to_numpy().ravel(order="F")))
+    print("feature columns:", list(fvol.columns), list(fvar.columns))
+
+    tvol = make_forward_volatility_target(pv, h5, 252.0)
+    tvar = make_forward_variance_target(pv, h5, 252.0)
+    nnls_names = ("parkinson_current_vol", "parkinson_lwma5_vol", "rogers_satchell_mean21_vol",
+                  "downside_return_current_vol", "parkinson_lag2_vol")
+    cases = [
+        ("mean", VM.EXPANDING_MEAN, VolForecastConfig(), fvol, tvol),
+        ("pers", VM.PERSISTENCE, VolForecastConfig(("parkinson_mean5_vol",)), fvol, tvol),
+        ("ewma", VM.EWMA, VolForecastConfig(("parkinson_current_vol",), ewma_decay=0.9), fvol, tvol),
+        ("har", VM.HAR, VolForecastConfig(("parkinson_current_var", "parkinson_mean5_var",
+                                            "parkinson_mean10_var"), forecast_space="variance"), fvar, tvar),
+        ("nnls", VM.POOLED_OHLC_NNLS, VolForecastConfig(nnls_names), fvol, tvol),
+    ]
+    for name, model, cfg, feats, tgt in cases:
+        fit = fit_volatility_forecaster(feats.iloc[:250], tgt.iloc[:250], model, cfg)
+        put(f"est_fit_{name}", nan_to([fit.intercept, *fit.coefficients, fit.residual_sum_squares,
+                                       fit.n_obs, idx.get_loc(fit.training_start) + 1,
+                                       idx.get_loc(fit.training_end) + 1,
+                                       np.nan if fit.ewma_state is None else fit.ewma_state]))
+        rows = feats.iloc[260:300]
+        pred = predict_volatility_forecaster(fit, rows)
+        put(f"est_pred_{name}", pred.to_frame().to_numpy().ravel(order="F"))
+
+    results = {}
+    wf = [("mean", None), ("pers", None), ("ewma", 80), ("har", None), ("har", 100), ("nnls", None)]
+    for name, window in wf:
+        _, model, cfg, feats, _ = [c for c in cases if c[0] == name][0]
+        res = walk_forward_volatility_forecast(feats, pv, h5, model, cfg, annualization_factor=252.0,
+                                               min_train_size=60, refit_every=20, window=window)
+        key = f"est_wf_{name}" + ("" if window is None else f"_w{window}")
+        results[key] = res
+        put(key + "_pred", nan_to(np.concatenate((res.predicted_variances, res.predicted_volatilities))))
+        put(key + "_real", nan_to(np.concatenate((res.realized_variances, res.realized_volatilities))))
+        ids = [0 if r is None else r + 1 for r in res.refit_ids]
+        put(key + "_meta", [*ids, *est_positions(idx, res.training_starts), *est_positions(idx, res.training_ends),
+                            *[0 if v is None else v for v in res.training_n_obs],
+                            *est_positions(idx, res.target_starts), *est_positions(idx, res.target_ends)])
+        put(key + "_refits", est_positions(idx, res.refit_origins))
+        put(key + "_fits", nan_to([x for f in res.fits for x in (f.intercept, *f.coefficients, f.residual_sum_squares,
+                                   f.n_obs, np.nan if f.ewma_state is None else f.ewma_state)]))
+        ev = evaluate_volatility_forecast(res)
+        put(key + "_eval", [ev.n_obs, ev.volatility_rmse, ev.volatility_mae, ev.volatility_bias, ev.variance_mse,
+                            ev.variance_qlike])
+    base = results["est_wf_mean"]
+    for key in ("est_wf_pers", "est_wf_ewma_w80", "est_wf_har", "est_wf_nnls"):
+        cp = compare_volatility_forecasts(results[key], base, variance_floor=1e-6)
+        put(key + "_cmp", [cp.n_obs, cp.volatility_rmse_gain, cp.volatility_mae_gain,
+                           cp.absolute_volatility_bias_gain, cp.variance_mse_gain, cp.variance_qlike_gain])
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
@@ -1652,5 +1796,6 @@ if __name__ == "__main__":
          "fitters": section_fitters,
          "rough": section_rough,
          "rates": section_rates,
-         "rate_chains": section_rate_chains}[section]()
+         "rate_chains": section_rate_chains,
+         "estimation": section_estimation}[section]()
     print(f"wrote section {section} to {path}")

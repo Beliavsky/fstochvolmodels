@@ -133,6 +133,7 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_factor_hjm` | `pricers/factor_hjm/{rate_factor_basis,rate_logsv_params}.py`: Cheyette, Nelson-Siegel and piecewise-exponential bases, single- and multi-factor parameters, annuity and T-forward measure transforms |
 | `svm_rate_logsv` | `pricers/factor_hjm/{rate_affine_expansion,rate_logsv_pricer,factor_hjm_pricer}.py`: MGF affine expansion, futures convexity, swaption and futures-option pricers, Monte Carlo |
 | `svm_rate_chains` | `SwOptionChain` and `FutOptionChain` of `data/option_chain.py`, `RateLogSVPricer` and `RateFutLogSVPricer`, and the remaining Monte Carlo helpers of `rate_logsv_pricer.py` |
+| `svm_vol_estimation` | `estimation/{ohlc,realized_volatility}.py`, `estimation/forecasting/*.py`: OHLC variance estimators, forward realized targets, volatility features, five forecast models (expanding mean, persistence, EWMA, HAR, pooled OHLC NNLS), walk-forward forecasts and losses |
 | `svm_lsv` | `models/lsv/{model,propagation,simulation}.py`, `pricers/lsv_mc_pricer.py`: leverage surfaces, backbone, fixed log-forward jumps, PDE propagation and Monte Carlo |
 | `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surfaces, parametric formulas and coefficients) |
 | `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
@@ -212,6 +213,13 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   call; `rate_logsv_mc_chain_pricer` here) and `simulate_logsv_futures_MF2` (misordered arguments).
   Their references come from the Python code with the same fixes patched in memory, and agree to
   1e-14.
+* **Estimation and forecasting:** the OHLC estimators, per-date aggregation of intraday bars,
+  forward targets, features, model fits and predictions, purged walk-forward forecasts (expanding
+  and rolling) and their losses and comparisons agree with Python to 1e-13 or better, on synthetic
+  bars with missing values. pandas objects become arrays with NaN for missing values and 1-based
+  row positions instead of timestamps. Intraday bars are aggregated by calendar date (YYYYMMDD
+  integers), which matches `resample("B")` for weekday bars, and the annualisation factor is
+  explicit (`ohlc_annualization_factor` translates a pandas frequency string).
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -225,10 +233,10 @@ kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the
 calibration modes, LSV Monte Carlo against the LSV PDE, a Hawkes calibration, regime-switching Monte Carlo against Fourier, and the documented factor HJM
 swaption smiles and annuity-measure bound.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers|fitters|rough|rates|rate_chains} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers|fitters|rough|rates|rate_chains|estimation} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
 ## Not translated
 
-* Estimation and forecasting, plotting, data fetching and the paper replication scripts.
+* Plotting, data fetching and the paper replication scripts.

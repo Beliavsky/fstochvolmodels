@@ -49,6 +49,7 @@ module stochvolmodels
    use svm_pde_pricers
    use svm_logsv_sensitivities
    use svm_gmm
+   use svm_vol_estimation
    implicit none
    public
 end module stochvolmodels
