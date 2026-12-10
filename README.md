@@ -123,6 +123,9 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_basket` | `models/basket/*.py`: correlated local-vol equity basket with quanto drift, monitoring grids, dyadically refined path blocks |
 | `svm_products` | `products/{payoffs,accumulator,barrier_reverse_convertible}.py`, `pricers/_barrier_monitoring.py`: payoffs, accumulator terms and state, BRC terms, Brownian-bridge barrier weights |
 | `svm_product_pricers` | `pricers/accumulator.py` (forward-density quotes and marks with mesh certification), `pricers/barrier_reverse_convertible.py` (Monte Carlo marks and par coupons with Frechet knock-in bounds) |
+| `svm_least_squares` | bounded nonlinear least squares in place of `scipy.optimize.least_squares` (projected Levenberg-Marquardt) |
+| `svm_dupire` | `fitters/dupire.py`, `fitters/sparse_local_vol.py`, `check_call_slice` of `fitters/surface_checks.py`: Dupire recovery, variance buckets, sparse smile fit |
+| `svm_lsv_fitters` | `fitters/lsv_{projection,fixed_point,parametric,market,market_pipeline}.py`: leverage projection, fixed-point and parametric calibration, market adapter and pipeline |
 | `svm_lsv` | `models/lsv/{model,propagation,simulation}.py`, `pricers/lsv_mc_pricer.py`: leverage surfaces, backbone, fixed log-forward jumps, PDE propagation and Monte Carlo |
 | `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surfaces, parametric formulas and coefficients) |
 | `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
@@ -179,6 +182,10 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   BRC Monte Carlo marks agree within sampling error.
 * **Affine-expansion solvers:** the stiff BDF option (a port of scipy's BDF with the analytic
   Jacobian) agrees with Python to about 1e-14 and the semi-analytic fixed-point option to 1e-12.
+* **LSV and Dupire fitters:** conditional moments, leverage projection and the fixed-point
+  calibration agree with Python to about 1e-15; Dupire local variance, masks and variance buckets
+  to 1e-13. The parametric, pipeline and sparse local-vol fits use a different least-squares
+  method from scipy and agree at the optimum to between 1e-8 and 2e-4.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -191,12 +198,12 @@ on the legacy grid and with controlled quadrature, a bit-level match with the Py
 kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
 calibration modes, LSV Monte Carlo against the LSV PDE, a Hawkes calibration, and regime-switching Monte Carlo against Fourier.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete|products|solvers|fitters} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
 ## Not translated
 
-* Rough LogSV, LSV and Dupire fitters, factor HJM rates,
+* Rough LogSV, factor HJM rates,
   estimation and forecasting, plotting, data
   fetching and the paper replication scripts.

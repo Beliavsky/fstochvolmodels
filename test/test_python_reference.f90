@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete,products,solvers,fitters}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,13 +40,14 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(13) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(14) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
                                               'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt', &
                                               'test/reference/python_regime.txt', 'test/reference/python_discrete.txt', &
-                                              'test/reference/python_products.txt', 'test/reference/python_solvers.txt']
+                                              'test/reference/python_products.txt', 'test/reference/python_solvers.txt', &
+                                              'test/reference/python_fitters.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -69,6 +70,7 @@ program test_python_reference
    call discrete_cases()
    call products_cases()
    call solver_cases()
+   call fitter_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -1298,6 +1300,213 @@ contains
                                   flatten(logsv_chain_pricer(p, uni, is_analytic=.true.)), 1e-9_dp, 1e-12_dp)
       end do
    end subroutine solver_cases
+
+   !> LSV projection, fixed point and parametric calibration, Dupire, market pipeline, sparse local vol
+   subroutine fitter_cases()
+      type(grid1d_t) :: x, y, xg, xp
+      type(tensor_grid2d_t) :: g, grid, gp
+      type(lsv_projection_config_t) :: cfg
+      type(conditional_moment_result_t) :: mom
+      type(leverage_update_result_t) :: upd
+      type(logsv_params_t) :: params, pp
+      type(local_vol_surface_t) :: local, loc, loc2
+      type(lsv_projector_t) :: projector
+      type(lsv_projection_result_t) :: proj
+      type(lsv_fixed_point_calibrator_t) :: fpc
+      type(lsv_fixed_point_result_t) :: fp
+      type(call_surface_t) :: cs
+      type(dupire_recoverer_t) :: rec
+      type(dupire_result_t) :: res
+      type(local_vol_surface_t) :: lvs
+      type(implied_vol_target_t) :: tgt, tgt2
+      type(lsv_parametric_calibrator_t) :: pc
+      type(lsv_parametric_result_t) :: fit
+      type(option_chain_t) :: chain, sl_chain
+      type(lsv_option_chain_adapter_t) :: adapter
+      type(lsv_calibration_input_t) :: inp
+      type(lsv_market_pipeline_t) :: pipe
+      type(lsv_market_pipeline_result_t) :: run
+      type(sparse_local_vol_fit_t) :: sl
+      type(vec_t), allocatable :: k(:), bid(:), ask(:)
+      type(cvec_t), allocatable :: ty(:)
+      real(dp), allocatable :: dens(:, :), target(:), v(:), calls(:, :), fk(:), times(:), strikes(:), fwds(:), dfs(:)
+      real(dp), allocatable :: mc_ref(:), mc_got(:), ref(:)
+      real(dp) :: vols(2), worst
+      real(dp), parameter :: mny1(5) = [1.15_dp, 0.87_dp, 1.0_dp, 0.95_dp, 1.05_dp], mny2(4) = [0.85_dp, 1.10_dp, 0.97_dp, &
+                                                                                                    1.03_dp]
+      real(dp), parameter :: mny3(6) = [1.13_dp, 1.0_dp, 0.94_dp, 0.89_dp, 1.06_dp, 1.18_dp]
+      logical :: found
+      integer :: i, j, n
+      x = grid1d_concentrated(-0.9_dp, 0.9_dp, 41, 0.0_dp, 0.12_dp)
+      y = new_grid1d([0.0_dp, 0.1_dp, 0.15_dp, 0.2_dp, 0.25_dp, 0.3_dp, 0.5_dp])
+      g = new_tensor_grid2d(x, y)
+      allocate (dens(41, 7))
+      do j = 1, 7
+         dens(:, j) = exp(-0.5_dp*(x%nodes/0.2_dp)**2 - 0.5_dp*((y%nodes(j) - 0.2_dp)/0.07_dp)**2)
+      end do
+      dens(39:41, :) = dens(39:41, :)*1e-20_dp
+      dens = dens/g%integrate(dens)
+      cfg%damping = 0.7_dp
+      mom = project_conditional_variance(g, dens, cfg)
+      call compare('fit_moments', [mom%marginal, pack(mom%conditional_second_moment, .not. mom%invalid_moment_mask), &
+                   merge(1.0_dp, 0.0_dp, mom%invalid_moment_mask)], 1e-12_dp, 1e-300_dp)
+      target = 0.22_dp + 0.05_dp*tanh(-x%nodes)
+      upd = recover_leverage_slice(target, mom, [(1.1_dp, i = 1, 41)], cfg, 1.05_dp)
+      call compare('fit_leverage', [upd%effective_second_moment, upd%bounded_leverage, upd%accepted_leverage, &
+                   merge(1.0_dp, 0.0_dp, upd%capped_mask)], 1e-12_dp, 1e-15_dp)
+
+      xg = grid1d_concentrated(-0.9_dp, 0.9_dp, 81, 0.0_dp, 0.12_dp)
+      grid = new_tensor_grid2d(xg, grid1d_concentrated(0.0_dp, 0.8_dp, 41, 0.2_dp, 0.05_dp))
+      params = logsv_params(sigma0=0.2_dp, theta=0.2_dp, beta=-0.3_dp, volvol=0.4_dp, kappa1=2.0_dp, kappa2=2.0_dp)
+      local = new_local_vol_surface([0.1_dp, 0.2_dp], xg, transpose(reshape([0.24_dp - 0.05_dp*tanh(2.0_dp*xg%nodes), &
+                                    0.25_dp - 0.04_dp*tanh(2.0_dp*xg%nodes)], [81, 2])))
+      projector%grid = grid
+      proj = projector%project(params, local, [16])
+      v = [c_order(proj%model%surface%values)]
+      do i = 1, size(proj%repricing)
+         v = [v, proj%repricing(i)%model_prices]
+      end do
+      do i = 1, size(proj%repricing)
+         v = [v, proj%repricing(i)%target_prices]
+      end do
+      call compare('fit_projector', v, 1e-8_dp, 1e-10_dp)
+      projector%config%collocation = COLLOCATION_MIDPOINT
+      proj = projector%project(params, local, [16])
+      call compare('fit_projector_mid', c_order(proj%model%surface%values), 1e-8_dp, 1e-10_dp)
+      fpc%grid = grid
+      fpc%config%maximum_iterations = 30
+      fp = fpc%calibrate(params, local, [16])
+      call compare('fit_fixed_point', [c_order(fp%model%surface%values), &
+                   (real(size(fp%slices(i)%iterations), dp), i = 1, size(fp%slices))], 1e-8_dp, 1e-10_dp)
+
+      times = [0.1_dp, 0.2_dp, 0.35_dp, 0.5_dp]
+      strikes = [70.0_dp, 80.0_dp, 90.0_dp, 95.0_dp, 100.0_dp, 105.0_dp, 110.0_dp, 120.0_dp, 135.0_dp]
+      fwds = [100.0_dp, 100.5_dp, 101.0_dp, 101.5_dp]
+      dfs = [0.995_dp, 0.99_dp, 0.982_dp, 0.975_dp]
+      fk = [85.0_dp, 90.0_dp, 95.0_dp, 100.0_dp, 105.0_dp, 110.0_dp, 115.0_dp]
+      allocate (calls(4, 7))
+      do i = 1, 4
+         calls(i, :) = bsm_slice_prices(times(i), 100.0_dp, fk, [(0.22_dp, j = 1, 7)], [('C ', j = 1, 7)], 1.0_dp)
+      end do
+      cs = new_call_surface(times, fk, calls, [100.0_dp], [1.0_dp])
+      res = rec%continuous(cs, dupire_repair_policy_t(1e-8_dp, 9.0_dp))
+      call compare('dupire_flat', [c_order(res%raw_local_variance), merge(1.0_dp, 0.0_dp, [c_order_l(res%valid_mask)])], &
+                   1e-9_dp, 1e-12_dp)
+      lvs = res%to_local_vol_surface()
+      call compare('dupire_flat_buckets', c_order(lvs%values), 1e-9_dp, 1e-11_dp)
+      deallocate (calls)
+      allocate (calls(4, 9))
+      do i = 1, 4
+         calls(i, :) = bsm_slice_prices(times(i), fwds(i), strikes, 0.24_dp - 0.08_dp*log(strikes/fwds(i)), &
+                                        [('C ', j = 1, 9)], dfs(i))
+      end do
+      cs = new_call_surface(times, strikes, calls, fwds, dfs)
+      res = rec%continuous(cs, dupire_repair_policy_t(0.01_dp, 0.2_dp))
+      call compare('dupire_skew', [c_order(res%local_variance), merge(1.0_dp, 0.0_dp, [c_order_l(res%repaired_mask)])], &
+                   1e-9_dp, 1e-12_dp)
+      lvs = res%to_local_vol_surface()
+      call compare('dupire_skew_buckets', c_order(lvs%values), 1e-8_dp, 1e-10_dp)
+      lvs = res%to_local_vol_surface(historical_endpoints=.true.)
+      call compare('dupire_skew_hist', c_order(lvs%values), 1e-9_dp, 1e-12_dp)
+      res = rec%jump_adjusted(cs, fixed_log_forward_jump_t(0.3_dp, -0.1_dp), dupire_repair_policy_t(0.01_dp, 0.2_dp))
+      call compare('dupire_jump', [c_order(res%jump_values), c_order(res%local_variance)], 1e-9_dp, 1e-12_dp)
+      lvs = res%to_local_vol_surface()
+      call compare('dupire_jump_buckets', c_order(lvs%values), 1e-8_dp, 1e-10_dp)
+
+      xp = grid1d_concentrated(-0.9_dp, 0.9_dp, 101, 0.0_dp, 0.12_dp)
+      gp = new_tensor_grid2d(xp, new_grid1d([0.1_dp, 0.15_dp, 0.2_dp, 0.25_dp, 0.3_dp]))
+      pp = logsv_params(sigma0=0.2_dp, theta=0.2_dp, beta=0.0_dp, volvol=0.0_dp)
+      vols = [0.2_dp, sqrt((0.2_dp**2 + 0.26_dp**2)/2.0_dp)]
+      tgt = new_implied_vol_target([0.1_dp, 0.2_dp], [94.0_dp, 100.0_dp, 106.0_dp], spread(vols, 2, 3), 100.0_dp, 0.97_dp)
+      call compare('fit_target_calls', c_order(tgt%target_calls), 1e-12_dp, 1e-12_dp)
+      call compare('fit_weights', [calibration_weights(WEIGHTING_VEGA_NORMALIZED, 0.2_dp, 100.0_dp, tgt%strikes, &
+                   [0.2_dp, 0.21_dp, 0.23_dp]), calibration_weights(WEIGHTING_LEGACY_ATM, 0.2_dp, 100.0_dp, tgt%strikes, &
+                   [0.2_dp, 0.21_dp, 0.23_dp])], 1e-13_dp, 1e-15_dp)
+      loc = new_local_vol_surface(tgt%times, xp, transpose(reshape([(0.2_dp, i = 1, 101), (0.26_dp, i = 1, 101)], [101, 2])))
+      pc%grid = gp
+      pc%config%family = LV_FLAT
+      fit = pc%calibrate(pp, tgt, loc, [40, 60], reshape([0.8_dp, 0.9_dp], [2, 1]))
+      v = [real(dp) ::]
+      do i = 1, 2
+         v = [v, fit%slices(i)%final_evaluation%model_implied_volatilities]
+      end do
+      call compare('fit_parametric_flat', [c_order(fit%parameter_values()), v], 2e-4_dp, 2e-5_dp)
+      tgt2 = new_implied_vol_target([0.15_dp], [(0.88_dp + 0.04_dp*i, i = 0, 6)], &
+                                    reshape([0.25_dp, 0.235_dp, 0.222_dp, 0.21_dp, 0.202_dp, 0.197_dp, 0.195_dp], [1, 7]))
+      loc2 = new_local_vol_surface(tgt2%times, new_grid1d(log(tgt2%strikes)), &
+                                   reshape([0.25_dp, 0.235_dp, 0.222_dp, 0.21_dp, 0.202_dp, 0.197_dp, 0.195_dp], [1, 7]))
+      pc%config%family = LV_SKEW
+      fit = pc%calibrate(pp, tgt2, loc2, [40])
+      call compare('fit_parametric_skew', [fit%slices(1)%prefit_parameters, c_order(fit%parameter_values()), &
+                   fit%slices(1)%final_evaluation%model_implied_volatilities], 2e-3_dp, 2e-5_dp)
+
+      allocate (k(3), ty(3), bid(3), ask(3))
+      k(1)%v = 79.0_dp*mny1; k(2)%v = 104.0_dp*mny2; k(3)%v = 131.0_dp*mny3
+      ty(1)%v = merge('P ', 'C ', mny1 < 1.0_dp); ty(2)%v = merge('P ', 'C ', mny2 < 1.0_dp)
+      ty(3)%v = merge('P ', 'C ', mny3 < 1.0_dp)
+      do i = 1, 3
+         bid(i)%v = [(0.17_dp, j = 1, size(k(i)%v))]
+         ask(i)%v = [(0.23_dp, j = 1, size(k(i)%v))]
+      end do
+      chain = new_option_chain([0.1_dp, 0.2_dp, 0.35_dp], [79.0_dp, 104.0_dp, 131.0_dp], k, ty, &
+                               ids=['front', 'next ', 'last '], discfactors=[0.99_dp, 0.96_dp, 0.92_dp], bid_ivs=bid, ask_ivs=ask)
+      adapter = new_lsv_option_chain_adapter(chain)
+      inp = adapter%build_calibration_input(grid_size=7)
+      call compare('fit_market', [inp%log_moneyness, c_order(inp%target%implied_volatilities), &
+                   c_order(inp%target%target_calls)], 1e-13_dp, 1e-14_dp)
+      pipe%calibrator%grid = new_tensor_grid2d(grid1d_concentrated(-1.0_dp, 1.0_dp, 101, 0.0_dp, 0.12_dp), &
+                                               new_grid1d([0.10_dp, 0.15_dp, 0.20_dp, 0.25_dp, 0.30_dp]))
+      pipe%calibrator%config%family = LV_FLAT
+      pipe%pde_pricer%grid = new_tensor_grid2d(grid1d_concentrated(-1.1_dp, 1.1_dp, 151, 0.0_dp, 0.12_dp), &
+                                               new_grid1d([0.10_dp, 0.15_dp, 0.20_dp, 0.25_dp, 0.30_dp]))
+      pipe%pde_pricer%has_grid = .true.
+      pipe%pde_pricer%steps_per_interval = [24, 36, 48]
+      pipe%mc_config = lsv_mc_config_t(paths=16384, steps_per_year=144, seed=71)
+      run = pipe%run(chain, pp, grid_size=7, repair_policy=dupire_repair_policy_t(0.03_dp, 0.038_dp), &
+                     calibration_steps_per_interval=[18, 24, 32])
+      v = [c_order(run%prefit_local_volatility%values), c_order(run%calibration%parameter_values())]
+      do i = 1, 3
+         v = [v, run%original(i)%pde_prices]
+      end do
+      do i = 1, 3
+         v = [v, run%normalized(i)%pde_implied_vols]
+      end do
+      v = [v, run%acceptance%dupire_repaired_fraction, run%acceptance%pde_target_iv_rmse, &
+           run%acceptance%market_spread_coverage]
+      call compare('fit_pipeline', v, 2e-4_dp, 2e-5_dp)
+      call get_ref('fit_pipeline_mc', ref, found)
+      if (found) then
+         mc_got = [real(dp) ::]
+         do i = 1, 3
+            mc_got = [mc_got, run%original(i)%mc_prices]
+         end do
+         n = size(mc_got)
+         v = [real(dp) ::]
+         do i = 1, 3
+            v = [v, run%original(i)%mc_standard_errors]
+         end do
+         worst = maxval(abs(mc_got - ref(1:n))/sqrt(v**2 + ref(n + 1:2*n)**2 + 1e-30_dp))
+         if (worst < 4.5_dp) then
+            n_pass = n_pass + 1
+            write (*, '(a,t52,a,f6.2)') 'PASS fit_pipeline_mc', 'max z ', worst
+         else
+            n_fail = n_fail + 1
+            write (*, '(a,t52,a,f6.2)') 'FAIL fit_pipeline_mc', 'max z ', worst
+         end if
+      end if
+      sl_chain = new_option_chain([180.0_dp/365.0_dp], [1.0_dp], [vec_t([0.8_dp, 0.9_dp, 1.0_dp, 1.1_dp, 1.2_dp])], &
+                                  [cvec_t(['P ', 'P ', 'C ', 'C ', 'C '])], ids=['6M'], discfactors=[0.98_dp], &
+                                  mid_ivs=[vec_t([0.25_dp, 0.235_dp, 0.22_dp, 0.212_dp, 0.204_dp])])
+      sl = fit_sparse_local_vol(sl_chain, 1.0_dp)
+      call compare('fit_sparse', [sl%surface%values(1, :), sl%residual_iv_bp, sl%refined_iv_bp, &
+                   sl%time_grid(size(sl%time_grid) - 1:)], 1e-5_dp, 2e-3_dp)
+   end subroutine fitter_cases
+
+   function c_order_l(m) result(f)
+      logical, intent(in) :: m(:, :)
+      logical :: f(size(m))
+      f = reshape(transpose(m), [size(m)])
+   end function c_order_l
 
    !> Brownian-bridge weights on deterministic inputs (the Python levels use its own
    !> generator, so this checks structure: forced hits and the bound ordering)

@@ -18,6 +18,7 @@ SECTION is one of
     discrete    TGARCH recursion and correlated local-vol basket: exact parts and Monte Carlo moments
     products    payoffs, accumulator state and PDE quotes, barrier monitoring, BRC marks
     solvers     LogSV affine expansion with the stiff BDF solver and the semi-analytic fixed point
+    fitters     LSV projection, fixed point and parametric calibration, Dupire, market pipeline, sparse local vol
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -969,6 +970,149 @@ def section_solvers():
             put(f"solver_chain_analytic_{name}", flat(pricer.price_chain(uniform_chain(), p, is_analytic=True)))
 
 
+def section_fitters():
+    import time
+    from stochvolmodels.pde_solvers import Grid1D, TensorGrid2D
+    from stochvolmodels.models.lsv.local_vol import LocalVolSurface, LocalVolFamily
+    from stochvolmodels.fitters.lsv_projection import (
+        SequentialLSVProjector, LSVProjectionConfig, project_conditional_variance, recover_leverage_slice)
+    from stochvolmodels.fitters.lsv_fixed_point import LSVFixedPointCalibrator, LSVFixedPointConfig
+    from stochvolmodels.fitters.dupire import CallSurface, DupireRecoverer, DupireRepairPolicy
+    from stochvolmodels.fitters.lsv_parametric import (
+        LSVParametricCalibrator, LSVParametricCalibrationConfig, ImpliedVolCalibrationTarget, calibration_weights,
+        CalibrationWeighting)
+    from stochvolmodels.fitters.lsv_market import LSVOptionChainAdapter
+    from stochvolmodels.fitters.lsv_market_pipeline import LSVMarketPipeline
+    from stochvolmodels.fitters.sparse_local_vol import fit_sparse_local_vol
+    from stochvolmodels.pricers.logsv_pde_pricer import LogSvPdePricer
+    from stochvolmodels.pricers.lsv_mc_pricer import LSVMonteCarloPricer
+    from stochvolmodels.models.lsv.simulation import LSVMonteCarloConfig
+    from stochvolmodels.models.lsv import FixedLogForwardJump
+    import vanilla_option_pricers as vop
+
+    # conditional moments and leverage recovery on a synthetic density
+    x = Grid1D.concentrated(-0.9, 0.9, 41, 0.0, 0.12)
+    y = Grid1D([0.0, 0.1, 0.15, 0.2, 0.25, 0.3, 0.5])
+    g = TensorGrid2D(x, y)
+    dens = np.exp(-0.5 * (x.nodes[:, None] / 0.2) ** 2 - 0.5 * ((y.nodes[None, :] - 0.2) / 0.07) ** 2)
+    dens[-3:, :] *= 1e-20
+    dens /= g.integrate(dens)
+    cfg = LSVProjectionConfig(damping=0.7)
+    mom = project_conditional_variance(g, dens, cfg)
+    put("fit_moments", np.r_[mom.marginal, mom.conditional_second_moment[~mom.invalid_moment_mask],
+                             mom.invalid_moment_mask.astype(float)])
+    target = 0.22 + 0.05 * np.tanh(-x.nodes)
+    upd = recover_leverage_slice(target, mom, np.full(x.size, 1.1), cfg, volatility_scale=1.05)
+    put("fit_leverage", np.r_[upd.effective_second_moment, upd.bounded_leverage, upd.accepted_leverage,
+                              upd.capped_mask.astype(float)])
+
+    # projector and fixed point on the documented grid with a skewed target
+    xg = Grid1D.concentrated(-0.9, 0.9, 81, 0.0, 0.12)
+    grid = TensorGrid2D(xg, Grid1D.concentrated(0.0, 0.8, 41, 0.2, 0.05))
+    params = LogSvParams(sigma0=0.2, theta=0.2, beta=-0.3, volvol=0.4, kappa1=2.0, kappa2=2.0)
+    local = LocalVolSurface([0.1, 0.2], xg, np.vstack([0.24 - 0.05 * np.tanh(2 * xg.nodes),
+                                                       0.25 - 0.04 * np.tanh(2 * xg.nodes)]))
+    t0 = time.time()
+    proj = SequentialLSVProjector(grid).project(params, local, steps_per_interval=16)
+    put("fit_projector", np.r_[proj.model.leverage_surface.values.ravel(),
+                               flat([r.model_prices for r in proj.repricing]),
+                               flat([r.target_prices for r in proj.repricing])])
+    mid = SequentialLSVProjector(grid, LSVProjectionConfig(collocation="midpoint")).project(
+        params, local, steps_per_interval=16)
+    put("fit_projector_mid", mid.model.leverage_surface.values.ravel())
+    fpc = LSVFixedPointCalibrator(grid, LSVFixedPointConfig(maximum_iterations=30))
+    fp = fpc.calibrate(params, local, steps_per_interval=16)
+    put("fit_fixed_point", np.r_[fp.model.leverage_surface.values.ravel(),
+                                 [len(s.iterations) for s in fp.slices]])
+    print("projection time", time.time() - t0)
+
+    # Dupire recovery: Black flat strip (exact buckets) and a skewed surface with repair
+    times = np.array([0.1, 0.2, 0.35, 0.5])
+    strikes = np.array([70.0, 80.0, 90.0, 95.0, 100.0, 105.0, 110.0, 120.0, 135.0])
+    fwds = np.array([100.0, 100.5, 101.0, 101.5])
+    dfs = np.array([0.995, 0.99, 0.982, 0.975])
+    fk = np.array([85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 115.0])
+    flat_calls = np.vstack([vop.compute_bsm_vanilla_slice_prices(ttm=t, forward=100.0, strikes=fk,
+                                                                 vols=np.full(fk.size, 0.22),
+                                                                 optiontypes=np.full(fk.size, "C"), discfactor=1.0)
+                            for t in times])
+    cs = CallSurface(times, fk, flat_calls, 100.0, 1.0)
+    res = DupireRecoverer().continuous(cs, repair_policy=DupireRepairPolicy(1e-8, 9.0))
+    put("dupire_flat", np.r_[res.raw_local_variance.ravel(), res.valid_mask.ravel().astype(float)])
+    put("dupire_flat_buckets", res.to_local_vol_surface().values.ravel())
+    skew_vols = [0.24 - 0.08 * np.log(strikes / f) for f in fwds]
+    skew_calls = np.vstack([vop.compute_bsm_vanilla_slice_prices(ttm=t, forward=f, strikes=strikes, vols=v,
+                                                                 optiontypes=np.full(strikes.size, "C"), discfactor=d)
+                            for t, f, d, v in zip(times, fwds, dfs, skew_vols)])
+    cs2 = CallSurface(times, strikes, skew_calls, fwds, dfs)
+    res2 = DupireRecoverer().continuous(cs2, repair_policy=DupireRepairPolicy(0.01, 0.2))
+    put("dupire_skew", np.r_[res2.local_variance.ravel(), res2.repaired_mask.ravel().astype(float)])
+    put("dupire_skew_buckets", res2.to_local_vol_surface().values.ravel())
+    put("dupire_skew_hist", res2.to_local_vol_surface(historical_endpoints=True).values.ravel())
+    res3 = DupireRecoverer().jump_adjusted(cs2, FixedLogForwardJump(0.3, -0.1),
+                                           repair_policy=DupireRepairPolicy(0.01, 0.2))
+    put("dupire_jump", np.r_[res3.jump_adjustment.values.ravel(), res3.local_variance.ravel()])
+    put("dupire_jump_buckets", res3.to_local_vol_surface().values.ravel())
+
+    # parametric calibration (flat family, test case) and a product-family fit
+    xp = Grid1D.concentrated(-0.9, 0.9, 101, 0.0, 0.12)
+    gp = TensorGrid2D(xp, Grid1D([0.1, 0.15, 0.2, 0.25, 0.3]))
+    pp = LogSvParams(sigma0=0.2, theta=0.2, beta=0.0, volvol=0.0)
+    vols = np.array([0.2, np.sqrt((0.2**2 + 0.26**2) / 2)])
+    tgt = ImpliedVolCalibrationTarget([0.1, 0.2], [94.0, 100.0, 106.0], np.repeat(vols[:, None], 3, axis=1), 100.0, 0.97)
+    put("fit_target_calls", tgt.target_calls.ravel())
+    put("fit_weights", np.r_[calibration_weights(CalibrationWeighting.VEGA_NORMALIZED, 0.2, 100.0, tgt.strikes, [0.2, 0.21, 0.23]),
+                             calibration_weights(CalibrationWeighting.LEGACY_ATM, 0.2, 100.0, tgt.strikes, [0.2, 0.21, 0.23])])
+    loc = LocalVolSurface(tgt.times, xp, np.repeat([[0.2], [0.26]], xp.size, axis=1))
+    t0 = time.time()
+    fit = LSVParametricCalibrator(gp, LSVParametricCalibrationConfig(family=LocalVolFamily.FLAT)).calibrate(
+        pp, tgt, loc, [40, 60], initial_parameters=[[0.8], [0.9]])
+    put("fit_parametric_flat", np.r_[fit.parameter_values.ravel(),
+                                     flat([r.final_evaluation.model_implied_volatilities for r in fit.slices])])
+    tgt2 = ImpliedVolCalibrationTarget([0.15], np.linspace(0.88, 1.12, 7), [[0.25, 0.235, 0.222, 0.21, 0.202, 0.197, 0.195]])
+    loc2 = LocalVolSurface(tgt2.times, Grid1D(np.log(tgt2.strikes)), [[0.25, 0.235, 0.222, 0.21, 0.202, 0.197, 0.195]])
+    fit2 = LSVParametricCalibrator(gp, LSVParametricCalibrationConfig(family=LocalVolFamily.SKEW)).calibrate(
+        pp, tgt2, loc2, [40])
+    put("fit_parametric_skew", np.r_[fit2.slices[0].prefit_parameters, fit2.parameter_values.ravel(),
+                                     fit2.slices[0].final_evaluation.model_implied_volatilities])
+    print("parametric time", time.time() - t0)
+
+    # market adapter and pipeline (deterministic parts)
+    f, d = np.array([79.0, 104.0, 131.0]), np.array([0.99, 0.96, 0.92])
+    moneyness = ([1.15, 0.87, 1.0, 0.95, 1.05], [0.85, 1.10, 0.97, 1.03], [1.13, 1.0, 0.94, 0.89, 1.06, 1.18])
+    chain = OptionChain(ttms=np.array([0.1, 0.2, 0.35]), forwards=f, discfactors=d, ids=np.array(["front", "next", "last"]),
+                        strikes_ttms=tuple(v * np.array(k) for v, k in zip(f, moneyness)),
+                        optiontypes_ttms=tuple(np.where(np.array(k) < 1, "P", "C") for k in moneyness),
+                        bid_ivs=tuple(np.full(len(k), 0.17) for k in moneyness),
+                        ask_ivs=tuple(np.full(len(k), 0.23) for k in moneyness))
+    inp = LSVOptionChainAdapter(chain).build_calibration_input(grid_size=7)
+    put("fit_market", np.r_[inp.log_moneyness, inp.target.implied_volatilities.ravel(), inp.target.target_calls.ravel()])
+    y5 = Grid1D([0.10, 0.15, 0.20, 0.25, 0.30])
+    pipeline = LSVMarketPipeline(
+        LSVParametricCalibrator(TensorGrid2D(Grid1D.concentrated(-1.0, 1.0, 101, 0.0, 0.12), y5),
+                                LSVParametricCalibrationConfig(family=LocalVolFamily.FLAT)),
+        LogSvPdePricer(grid=TensorGrid2D(Grid1D.concentrated(-1.1, 1.1, 151, 0.0, 0.12), y5), steps_per_interval=(24, 36, 48)),
+        LSVMonteCarloPricer(config=LSVMonteCarloConfig(16384, 144, 71)))
+    t0 = time.time()
+    run = pipeline.run(chain, pp, grid_size=7, repair_policy=DupireRepairPolicy(0.03, 0.038),
+                       calibration_steps_per_interval=[18, 24, 32])
+    put("fit_pipeline", np.r_[run.prefit_local_volatility.values.ravel(), run.calibration.parameter_values.ravel(),
+                              flat([r.pde_prices for r in run.original]), flat([r.pde_implied_vols for r in run.normalized]),
+                              run.acceptance.dupire_repaired_fraction, run.acceptance.pde_target_iv_rmse,
+                              run.acceptance.market_spread_coverage])
+    put("fit_pipeline_mc", np.r_[flat([r.mc_prices for r in run.original]),
+                                 flat([r.mc_standard_errors for r in run.original])])
+    print("pipeline time", time.time() - t0)
+
+    # sparse local volatility
+    sl_chain = OptionChain(ttms=np.array([180 / 365]), forwards=np.ones(1), discfactors=np.array([0.98]), ids=np.array(["6M"]),
+                           strikes_ttms=[np.array([0.8, 0.9, 1.0, 1.1, 1.2])],
+                           optiontypes_ttms=[np.array(["P", "P", "C", "C", "C"])],
+                           mid_ivs=[np.array([0.25, 0.235, 0.22, 0.212, 0.204])])
+    sl = fit_sparse_local_vol(sl_chain, spot=1.0)
+    put("fit_sparse", np.r_[sl.surface.values.ravel(), sl.residual_iv_bp, sl.refined_iv_bp, sl.time_grid[-2:]])
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
@@ -978,5 +1122,6 @@ if __name__ == "__main__":
          "hawkes": section_hawkes, "regime": section_regime,
          "discrete": section_discrete,
          "products": section_products,
-         "solvers": section_solvers}[section]()
+         "solvers": section_solvers,
+         "fitters": section_fitters}[section]()
     print(f"wrote section {section} to {path}")
