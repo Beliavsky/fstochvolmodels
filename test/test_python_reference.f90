@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,11 +40,11 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(8) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(9) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
-                                              'test/reference/python_terminal.txt']
+                                              'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -62,6 +62,7 @@ program test_python_reference
    call jump_cases()
    call lsv_cases()
    call terminal_cases()
+   call hawkes_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -935,6 +936,42 @@ contains
       call compare('ig_chain', flatten(inverse_gamma_price_chain(chain, inverse_gamma_params_t(3.0_dp, 0.08_dp, 1.0_dp, &
                    -0.5_dp, 1.0_dp), quadrature_order=64)), 1e-9_dp, 1e-11_dp)
    end subroutine terminal_cases
+
+   !> Hawkes jump-diffusion Fourier prices, risk kernel and seeded Monte Carlo
+   subroutine hawkes_cases()
+      type(option_chain_t) :: chain, small
+      type(hawkes_jd_params_t) :: p, gp
+      type(rng_t) :: rng
+      type(vec_t), allocatable :: pr(:), se(:)
+      real(dp), allocatable :: norm(:), fwd(:), x(:), lp(:), lm(:)
+      integer, parameter :: n = 64
+      chain = new_option_chain([1.0_dp/52.0_dp, 0.25_dp], [100.0_dp, 101.0_dp], [vec_t([90.0_dp, 100.0_dp, 110.0_dp]), &
+                               vec_t([70.0_dp, 100.0_dp, 140.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'P ', 'C '])], discfactors=[0.999_dp, 0.99_dp])
+      call compare('hawkes_prices', flatten(hawkes_price_chain(chain, p)), 1e-9_dp, 1e-10_dp)
+      call compare('hawkes_ivs', flatten(hawkes_compute_model_ivols_for_chain(chain, p)), 1e-8_dp, 1e-10_dp)
+      call compare('hawkes_conds', [p%jump1_cond(), p%jump2_cond(), p%compensator_p(), p%compensator_m()], &
+                   1e-14_dp, 1e-15_dp)
+      gp%sigma = 0.5_dp
+      gp%has_gamma = .true.
+      gp%risk_premia_gamma = 0.4_dp
+      call hawkesjd_forwards_under_risk_kernel(gp, 0.4_dp, chain, norm, fwd)
+      call compare('hawkes_kernel_forwards', [norm, fwd], 1e-10_dp, 1e-12_dp)
+      call compare('hawkes_gamma_prices', flatten(hawkes_price_chain(chain, gp)), 1e-8_dp, 1e-8_dp)
+      call rng%seed(7)
+      allocate (x(n), lp(n), lm(n))
+      x = 0.0_dp
+      lp = p%lambda_p
+      lm = p%lambda_m
+      call simulate_hawkesjd_terminal(0.02_dp, x, lp, lm, p, rng)
+      call compare('hawkes_mc_terminal', [x, lp, lm], 1e-12_dp, 1e-13_dp)
+      small = new_option_chain([0.01_dp, 0.03_dp], [100.0_dp, 100.0_dp], [vec_t([95.0_dp, 100.0_dp, 105.0_dp]), &
+                               vec_t([90.0_dp, 100.0_dp, 110.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'C ', 'C '])], discfactors=[1.0_dp, 0.999_dp])
+      call rng%seed(11)
+      call hawkesjd_mc_chain_pricer(small, p, pr, se, nb_path=500, rng=rng)
+      call compare('hawkes_mc_chain', [flatten(pr), flatten(se)], 1e-11_dp, 1e-12_dp)
+   end subroutine hawkes_cases
 
    subroutine lsv_pde_case(key, pricer, m, chain)
       character(len=*), intent(in) :: key

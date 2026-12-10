@@ -13,6 +13,7 @@ SECTION is one of
     lsv         LSV model: leverage surfaces, backbones and fixed log-forward jumps in LogSvPdePricer;
                 parametric local-volatility formulas
     terminal    one-maturity terminal laws: Student-t (prices, drift, calibration) and inverse-gamma/normal
+    hawkes      Hawkes jump-diffusion: Fourier prices with and without the risk kernel, seeded Monte Carlo
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -693,10 +694,55 @@ def section_terminal():
     put("ig_chain", flat(InverseGammaNormalPricer().price_chain(ch, prm, quadrature_order=64)))
 
 
+def section_hawkes():
+    import time
+    from stochvolmodels.pricers.hawkes_jd_pricer import (
+        HawkesJDPricer, HawkesJDParams, hawkesjd_forwards_under_risk_kernel, simulate_hawkesjd_terminal,
+        hawkesjd_mc_chain_pricer)
+    chain = OptionChain(ttms=np.array([1.0 / 52.0, 0.25]), forwards=np.array([100.0, 101.0]),
+                        discfactors=np.array([0.999, 0.99]),
+                        strikes_ttms=(np.array([90.0, 100.0, 110.0]), np.array([70.0, 100.0, 140.0])),
+                        optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "P", "C"])),
+                        ids=np.array(["1w", "3m"]))
+    params = HawkesJDParams()
+    t0 = time.time()
+    pricer = HawkesJDPricer()
+    put("hawkes_prices", flat(pricer.price_chain(chain, params)))
+    put("hawkes_ivs", flat(pricer.compute_model_ivols_for_chain(chain, params)))
+    print("hawkes price time", time.time() - t0)
+    put("hawkes_conds", [params.jump1_cond, params.jump2_cond, params.compensator_p, params.compensator_m])
+    gp = HawkesJDParams(sigma=0.5, risk_premia_gamma=0.4)
+    norm, fwd = hawkesjd_forwards_under_risk_kernel(gp, 0.4, chain.ttms, chain.forwards)
+    put("hawkes_kernel_forwards", np.r_[norm, fwd])
+    put("hawkes_gamma_prices", flat(pricer.price_chain(chain, gp)))
+    put("hawkes_gamma_ivs", flat(pricer.compute_model_ivols_for_chain(chain, gp)))
+    np.random.seed(7)
+    n = 64
+    x, lp, lm = simulate_hawkesjd_terminal(ttm=0.02, x0=np.zeros(n), lambda_p0=params.lambda_p * np.ones(n),
+                                           lambda_m0=params.lambda_m * np.ones(n), mu=params.mu, sigma=params.sigma,
+                                           shift_p=params.shift_p, mean_p=params.mean_p, shift_m=params.shift_m,
+                                           mean_m=params.mean_m, theta_p=params.theta_p, kappa_p=params.kappa_p,
+                                           beta1_p=params.beta1_p, beta2_p=params.beta2_p, theta_m=params.theta_m,
+                                           kappa_m=params.kappa_m, beta1_m=params.beta1_m, beta2_m=params.beta2_m,
+                                           nb_path=n)
+    put("hawkes_mc_terminal", np.r_[x, lp, lm])
+    np.random.seed(11)
+    small = OptionChain(ttms=np.array([0.01, 0.03]), forwards=np.array([100.0, 100.0]),
+                        discfactors=np.array([1.0, 0.999]),
+                        strikes_ttms=(np.array([95.0, 100.0, 105.0]), np.array([90.0, 100.0, 110.0])),
+                        optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "C", "C"])),
+                        ids=np.array(["a", "b"]))
+    pr, se = hawkesjd_mc_chain_pricer(ttms=small.ttms, forwards=small.forwards, discfactors=small.discfactors,
+                                      strikes_ttms=small.strikes_ttms, optiontypes_ttms=small.optiontypes_ttms,
+                                      nb_path=500, **params.to_dict())
+    put("hawkes_mc_chain", np.r_[flat(pr), flat(se)])
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
         {"core": section_core, "controlled": section_controlled, "calib": section_calib,
          "prepared": section_prepared, "pde": section_pde, "jumps": section_jumps,
-         "lsv": section_lsv, "terminal": section_terminal}[section]()
+         "lsv": section_lsv, "terminal": section_terminal,
+         "hawkes": section_hawkes}[section]()
     print(f"wrote section {section} to {path}")

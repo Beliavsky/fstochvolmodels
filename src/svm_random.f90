@@ -32,7 +32,7 @@ module svm_random
    end type rng_t
 
    !> process-wide generator used when no generator is passed (numba global state)
-   type(rng_t), public, save :: global_rng
+   type(rng_t), public, save, target :: global_rng
 
    interface rng_normal
       module procedure rng_normal_1d, rng_normal_2d

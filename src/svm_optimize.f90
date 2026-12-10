@@ -21,6 +21,7 @@ module svm_optimize
       integer :: n_constraints = 0
       integer :: n_evals = 0
       logical :: has_gradient = .false.   !< use fg for the objective gradient (scipy jac=True)
+      real(dp) :: fd_step = 1.4901161193847656e-08_dp   !< forward-difference step (scipy options eps)
    contains
       procedure(f_iface), deferred :: f
       procedure :: c => default_constraints
@@ -101,7 +102,7 @@ contains
          if (m > 0) c0 = me%obj%c(x0)
          if (me%obj%has_gradient .and. m == 0) return
          do i = 1, size(x)
-            h = FD_EPSILON
+            h = me%obj%fd_step
             if (x0(i) + h > me%ub(i) .and. x0(i) - h >= me%lb(i)) h = -h
             xh = x0
             xh(i) = x0(i) + h
