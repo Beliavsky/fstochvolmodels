@@ -15,6 +15,7 @@ SECTION is one of
     terminal    one-maturity terminal laws: Student-t (prices, drift, calibration) and inverse-gamma/normal
     hawkes      Hawkes jump-diffusion: Fourier prices with and without the risk kernel, seeded Monte Carlo
     regime      regime-switching LogSV: equilibrium, risk-neutral state, transforms, chain prices
+    discrete    TGARCH recursion and correlated local-vol basket: exact parts and Monte Carlo moments
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -794,11 +795,78 @@ def section_regime():
     put("regime_chain_ivs", np.r_[flat(res.growth_implied_vols), flat(res.stress_implied_vols)])
 
 
+def section_discrete():
+    from stochvolmodels.models.tgarch import TgarchParams, TgarchModel, derive_tgarch_limit_params
+    from stochvolmodels.models.tgarch.simulation import _step_grid, _exact_q_law
+    from stochvolmodels.models.basket.model import CorrelatedLocalVolModel
+    from stochvolmodels.models.basket.simulation import monitoring_grid
+    from stochvolmodels.models.lsv.local_vol import LocalVolSurface
+    from stochvolmodels.models.lsv.simulation import LSVMonteCarloConfig
+    from stochvolmodels.pde_solvers import Grid1D
+
+    def mean_se(x, antithetic=False):
+        x = np.asarray(x, dtype=float)
+        if antithetic:
+            h = x.size // 2
+            x = 0.5 * (x[:h] + x[h:2 * h])
+        return x.mean(), x.std(ddof=1) / np.sqrt(x.size)
+
+    p = TgarchParams(theta=0.2, kappa1=4.0, kappa2=4.0, beta=-1.0, eps=1.0, sigma0=0.2, r=0.03,
+                     gamma0=0.4, gamma1=0.5, eta0=0.3, eta1=-0.8, spot0=100.0)
+    lim = derive_tgarch_limit_params(p)
+    put("tgarch_limit", [lim.kappa1_hat, lim.kappa2_hat, lim.theta_hat, lim.d0, lim.d1_hat, lim.lambda0_bar,
+                         lim.lambda1_bar, lim.vartheta, lim.drift(0.15)])
+    put("tgarch_grid", list(_step_grid(1.0, 1.0 / 252.0)) + list(_step_grid(0.5, 0.1)) + list(_step_grid(0.3, 0.1)))
+    m, v = _exact_q_law(np.array([0.1, 0.2, 0.4]), 1.0 / 252.0, p)
+    put("tgarch_qlaw", np.r_[m, v])
+    model = TgarchModel(p)
+    vals = []
+    for measure in ("P", "Q_EXACT", "Q_LIMIT"):
+        paths = model.simulate_paths(measure=measure, maturity=0.5, max_dt=1.0 / 252.0, n_paths=40000, seed=3)
+        spot = paths.assets[:, 1, 0]
+        sigma = paths.states["sigma"][:, 1]
+        for x in (spot, sigma):
+            vals.extend(mean_se(x, antithetic=True))
+    paths = model.simulate_paths(measure="P", maturity=0.5, max_dt=1.0 / 252.0, n_paths=40000, seed=5,
+                                 track_log_weights=True)
+    w = np.exp(paths.log_likelihood_ratios)
+    vals.extend(mean_se(w * paths.assets[:, 1, 0], antithetic=True))
+    put("tgarch_mc", vals)
+
+    axis = Grid1D.uniform(-1.0, 1.0, 5)
+    sa = LocalVolSurface(np.array([0.5, 1.0]), axis, np.array([[0.30, 0.25, 0.20, 0.18, 0.17], [0.28, 0.24, 0.2, 0.19, 0.18]]))
+    sb = LocalVolSurface(np.array([1.0]), axis, np.array([[0.35, 0.3, 0.25, 0.24, 0.24]]))
+    bm = CorrelatedLocalVolModel(asof="t0", asset_ids=("A", "B"), currencies=("USD", "EUR"), settlement_currency="USD",
+                                 surfaces=(sa, sb), curve_times=[0.0, 0.4, 1.0],
+                                 forward_levels=[[100.0, 50.0], [101.0, 50.2], [103.0, 50.5]],
+                                 correlation=[[1.0, 0.6], [0.6, 1.0]], fx_vols=[0.0, 0.1],
+                                 equity_fx_correlations=[0.0, 0.5])
+    put("basket_grid", monitoring_grid(bm, np.array([0.25, 0.75, 1.0]), steps_per_year=12))
+    put("basket_grid_plain", monitoring_grid(bm, np.array([0.3, 1.0])))
+    put("basket_logfwd", bm.log_forwards(np.array([0.0, 0.2, 0.4, 0.7, 1.0])).ravel())
+    prov = bm.marginal_pde_coefficient_provider("B")
+    c = prov.evaluate(0.5, Grid1D.uniform(-1.0, 1.0, 9))
+    put("basket_quanto", np.r_[c.variance, c.drift])
+    cfg = LSVMonteCarloConfig(paths=40000, seed=41)
+    paths = bm.simulate_paths(observation_times=np.array([0.0, 0.5, 1.0]), config=cfg)
+    idx = [list(paths.observation_times).index(t) for t in (0.5, 1.0)]
+    vals = []
+    for k in idx:
+        for j in range(2):
+            vals.extend(mean_se(paths.assets[:, k, j], antithetic=True))
+            vals.extend(mean_se(paths.states["quadratic_variance"][:, k, j], antithetic=True))
+    la = np.log(paths.assets[:, idx[-1], 0]); lb = np.log(paths.assets[:, idx[-1], 1])
+    vals.append(np.corrcoef(la, lb)[0, 1])
+    put("basket_mc", vals)
+    put("basket_times", paths.observation_times)
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
         {"core": section_core, "controlled": section_controlled, "calib": section_calib,
          "prepared": section_prepared, "pde": section_pde, "jumps": section_jumps,
          "lsv": section_lsv, "terminal": section_terminal,
-         "hawkes": section_hawkes, "regime": section_regime}[section]()
+         "hawkes": section_hawkes, "regime": section_regime,
+         "discrete": section_discrete}[section]()
     print(f"wrote section {section} to {path}")

@@ -116,6 +116,8 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_inverse_gamma` | `models/inverse_gamma/terminal.py`, `pricers/inverse_gamma_pricer.py`: inverse-gamma/normal mixture on a generalized Gauss-Laguerre rule |
 | `svm_hawkes_jd` | `models/hawkes_jd/*.py`, `pricers/hawkes_jd_pricer.py`: Riccati transform, Fourier prices with and without the risk kernel, calibrations, Monte Carlo |
 | `svm_regime_logsv` | `models/regime_logsv/*.py`, `pricers/regime_switch_logsv_pricer.py`: CRRA equilibrium, induced risk-neutral state, state-conditional transforms and prices, Monte Carlo |
+| `svm_tgarch` | `models/tgarch/*.py`: discrete threshold-volatility recursion under P, exact Q and limit Q, likelihood-ratio weights |
+| `svm_basket` | `models/basket/*.py`: correlated local-vol equity basket with quanto drift, monitoring grids, dyadically refined path blocks |
 | `svm_lsv` | `models/lsv/{model,propagation,simulation}.py`, `pricers/lsv_mc_pricer.py`: leverage surfaces, backbone, fixed log-forward jumps, PDE propagation and Monte Carlo |
 | `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surfaces, parametric formulas and coefficients) |
 | `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
@@ -163,6 +165,10 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   about 1e-12, state-conditional log MGFs to 1e-10 and chain prices to 1e-12. Python integrates
   with DOP853 and this port with tighter RK45 tolerances, so agreement is limited by Python's
   integration tolerances. Its Monte Carlo is checked statistically against the Fourier prices.
+* **TGARCH and basket:** limit parameters, step grids, exact-Q laws, monitoring grids, forward
+  interpolation and quanto coefficients match Python exactly. Their simulations use numpy's
+  PCG64 in Python and this package's generator here, so terminal moments are compared within
+  Monte Carlo error.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -175,7 +181,7 @@ on the legacy grid and with controlled quadrature, a bit-level match with the Py
 kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
 calibration modes, LSV Monte Carlo against the LSV PDE, a Hawkes calibration, and regime-switching Monte Carlo against Fourier.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv|terminal|hawkes|regime|discrete} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 

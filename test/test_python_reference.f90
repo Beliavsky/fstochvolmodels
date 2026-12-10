@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv,terminal,hawkes,regime,discrete}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,12 +40,12 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(10) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(11) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
                                               'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt', &
                                               'test/reference/python_terminal.txt', 'test/reference/python_hawkes.txt', &
-                                              'test/reference/python_regime.txt']
+                                              'test/reference/python_regime.txt', 'test/reference/python_discrete.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -65,6 +65,7 @@ program test_python_reference
    call terminal_cases()
    call hawkes_cases()
    call regime_cases()
+   call discrete_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -1037,6 +1038,125 @@ contains
       call compare('regime_chain_ivs', [flatten(chain%compute_model_ivols_from_chain_data(g)), &
                    flatten(chain%compute_model_ivols_from_chain_data(sp))], 1e-6_dp, 1e-7_dp)
    end subroutine regime_cases
+
+   !> pass if Monte Carlo means agree within 4.5 combined standard errors; got and the
+   !> reference hold (mean, standard error) pairs, followed by n_exact values compared to atol
+   subroutine compare_mc(key, got, n_exact, atol)
+      character(len=*), intent(in) :: key
+      real(dp), intent(in) :: got(:)
+      integer, intent(in) :: n_exact
+      real(dp), intent(in) :: atol
+      real(dp), allocatable :: ref(:)
+      logical :: found
+      real(dp) :: worst, z
+      integer :: i, npair
+      call get_ref(key, ref, found)
+      if (.not. found) then
+         n_skip = n_skip + 1
+         write (*, '(a,a)') 'SKIP ', key
+         return
+      end if
+      if (size(ref) /= size(got)) then
+         n_fail = n_fail + 1
+         write (*, '(a,a,a,i0,a,i0)') 'FAIL ', key, ': size ', size(got), ' vs ', size(ref)
+         return
+      end if
+      npair = (size(got) - n_exact)/2
+      worst = 0.0_dp
+      do i = 1, npair
+         z = abs(got(2*i - 1) - ref(2*i - 1))/sqrt(got(2*i)**2 + ref(2*i)**2)
+         worst = max(worst, z/4.5_dp)
+      end do
+      do i = 2*npair + 1, size(got)
+         worst = max(worst, abs(got(i) - ref(i))/atol)
+      end do
+      if (worst <= 1.0_dp .and. all(is_finite(got))) then
+         n_pass = n_pass + 1
+         write (*, '(a,a,t52,a,f6.2)') 'PASS ', key, 'MC tolerance multiple ', worst
+      else
+         n_fail = n_fail + 1
+         write (*, '(a,a,t52,a,f6.2)') 'FAIL ', key, 'MC tolerance multiple ', worst
+      end if
+   end subroutine compare_mc
+
+   !> pair-mean (antithetic) sample mean and standard error
+   function mean_se(x) result(r)
+      real(dp), intent(in) :: x(:)
+      real(dp) :: r(2)
+      real(dp), allocatable :: y(:)
+      integer :: h
+      h = size(x)/2
+      y = 0.5_dp*(x(:h) + x(h + 1:2*h))
+      r(1) = sum(y)/h
+      r(2) = sqrt(sum((y - r(1))**2)/(h - 1))/sqrt(real(h, dp))
+   end function mean_se
+
+   !> TGARCH recursion and correlated local-vol basket
+   subroutine discrete_cases()
+      type(tgarch_params_t) :: p
+      type(tgarch_limit_params_t) :: lim
+      type(tgarch_terminal_t) :: t
+      type(correlated_local_vol_model_t) :: bm
+      type(local_vol_surface_t) :: sa, sb
+      type(quanto_provider_1d_t) :: prov
+      type(pde1d_coefficients_t) :: c
+      type(basket_paths_t) :: paths
+      real(dp), allocatable :: v(:), m(:), q(:), la(:), lb(:)
+      real(dp) :: dt1, dt2, dt3, cov
+      integer :: n1, n2, n3, k, j, ks(2)
+      integer, parameter :: measures(3) = [TGARCH_P, TGARCH_Q_EXACT, TGARCH_Q_LIMIT]
+      p = new_tgarch_params(0.2_dp, 4.0_dp, 4.0_dp, -1.0_dp, 1.0_dp, 0.2_dp, r=0.03_dp, gamma0=0.4_dp, gamma1=0.5_dp, &
+                            eta0=0.3_dp, eta1=-0.8_dp, spot0=100.0_dp)
+      lim = derive_tgarch_limit_params(p)
+      call compare('tgarch_limit', [lim%kappa1_hat, lim%kappa2_hat, lim%theta_hat, lim%d0, lim%d1_hat, lim%lambda0_bar, &
+                   lim%lambda1_bar, lim%vartheta, lim%drift(0.15_dp)], 1e-14_dp, 1e-15_dp)
+      call tgarch_step_grid(1.0_dp, 1.0_dp/252.0_dp, n1, dt1)
+      call tgarch_step_grid(0.5_dp, 0.1_dp, n2, dt2)
+      call tgarch_step_grid(0.3_dp, 0.1_dp, n3, dt3)
+      call compare('tgarch_grid', [real(n1, dp), dt1, real(n2, dp), dt2, real(n3, dp), dt3], 1e-15_dp, 1e-15_dp)
+      allocate (m(3), q(3))
+      call tgarch_exact_q_law([0.1_dp, 0.2_dp, 0.4_dp], 1.0_dp/252.0_dp, p, m, q)
+      call compare('tgarch_qlaw', [m, q], 1e-14_dp, 1e-15_dp)
+      v = [real(dp) ::]
+      do k = 1, 3
+         t = tgarch_simulate_terminal(p, measures(k), 0.5_dp, 1.0_dp/252.0_dp, 40000, 3)
+         v = [v, mean_se(t%spot), mean_se(t%sigma)]
+      end do
+      t = tgarch_simulate_terminal(p, TGARCH_P, 0.5_dp, 1.0_dp/252.0_dp, 40000, 5, track_log_weights=.true.)
+      v = [v, mean_se(exp(t%log_weights)*t%spot)]
+      call compare_mc('tgarch_mc', v, 0, 1.0_dp)
+
+      sa = new_local_vol_surface([0.5_dp, 1.0_dp], grid1d_uniform(-1.0_dp, 1.0_dp, 5), &
+                                 transpose(reshape([0.30_dp, 0.25_dp, 0.20_dp, 0.18_dp, 0.17_dp, &
+                                                    0.28_dp, 0.24_dp, 0.2_dp, 0.19_dp, 0.18_dp], [5, 2])))
+      sb = new_local_vol_surface([1.0_dp], grid1d_uniform(-1.0_dp, 1.0_dp, 5), &
+                                 reshape([0.35_dp, 0.3_dp, 0.25_dp, 0.24_dp, 0.24_dp], [1, 5]))
+      bm = new_correlated_local_vol_model('t0', ['A', 'B'], ['USD', 'EUR'], 'USD', [sa, sb], [0.0_dp, 0.4_dp, 1.0_dp], &
+                                          transpose(reshape([100.0_dp, 50.0_dp, 101.0_dp, 50.2_dp, 103.0_dp, 50.5_dp], &
+                                                            [2, 3])), &
+                                          reshape([1.0_dp, 0.6_dp, 0.6_dp, 1.0_dp], [2, 2]), [0.0_dp, 0.1_dp], &
+                                          [0.0_dp, 0.5_dp])
+      call compare('basket_grid', monitoring_grid(bm, [0.25_dp, 0.75_dp, 1.0_dp], 12), 1e-15_dp, 1e-15_dp)
+      call compare('basket_grid_plain', monitoring_grid(bm, [0.3_dp, 1.0_dp]), 1e-15_dp, 1e-15_dp)
+      call compare('basket_logfwd', c_order(bm%log_forwards([0.0_dp, 0.2_dp, 0.4_dp, 0.7_dp, 1.0_dp])), 1e-15_dp, 1e-15_dp)
+      prov = bm%marginal_pde_coefficient_provider('B')
+      call prov%evaluate(0.5_dp, grid1d_uniform(-1.0_dp, 1.0_dp, 9), c)
+      call compare('basket_quanto', [c%variance, c%drift], 1e-14_dp, 1e-16_dp)
+      paths = basket_simulate_paths(bm, [0.0_dp, 0.5_dp, 1.0_dp], lsv_mc_config_t(paths=40000, seed=41))
+      call compare('basket_times', paths%observation_times, 1e-15_dp, 1e-15_dp)
+      ks = [findloc(paths%observation_times, 0.5_dp, 1), findloc(paths%observation_times, 1.0_dp, 1)]
+      v = [real(dp) ::]
+      do k = 1, 2
+         do j = 1, 2
+            v = [v, mean_se(paths%assets(:, ks(k), j)), mean_se(paths%quadratic_variance(:, ks(k), j))]
+         end do
+      end do
+      la = log(paths%assets(:, ks(2), 1))
+      lb = log(paths%assets(:, ks(2), 2))
+      cov = sum((la - sum(la)/size(la))*(lb - sum(lb)/size(lb)))
+      v = [v, cov/sqrt(sum((la - sum(la)/size(la))**2)*sum((lb - sum(lb)/size(lb))**2))]
+      call compare_mc('basket_mc', v, 1, 0.02_dp)
+   end subroutine discrete_cases
 
    subroutine lsv_pde_case(key, pricer, m, chain)
       character(len=*), intent(in) :: key

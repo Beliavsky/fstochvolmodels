@@ -32,6 +32,8 @@ module stochvolmodels
    use svm_inverse_gamma
    use svm_hawkes_jd
    use svm_regime_logsv
+   use svm_tgarch
+   use svm_basket
    use svm_pde_pricers
    use svm_logsv_sensitivities
    use svm_gmm
