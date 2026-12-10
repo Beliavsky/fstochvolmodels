@@ -22,6 +22,12 @@ module stochvolmodels
    use svm_fourier_quadrature
    use svm_fourier_calibration
    use svm_prepared_fourier
+   use svm_pde_grids
+   use svm_pde_tridiagonal
+   use svm_pde_jumps
+   use svm_pde_1d
+   use svm_pde_2d
+   use svm_pde_pricers
    use svm_logsv_sensitivities
    use svm_gmm
    implicit none

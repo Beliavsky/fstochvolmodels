@@ -1,13 +1,49 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps}.txt.
 !> A missing file or key is reported as SKIP.
-program test_python_reference
+module reference_providers
    use stochvolmodels
    implicit none
+   !> time-dependent 1-D coefficients of the pde reference section (TimeVaryingProvider1D)
+   type, extends(coefficient_provider_1d_t) :: time_varying_provider_t
+   contains
+      procedure :: evaluate => tv_evaluate
+   end type time_varying_provider_t
+   !> generator of the explicit diffusion map in the Strang split reference case
+   type(operator1d_t) :: strang_operator
+contains
+   function strang_diffusion(values, direction, step_size) result(r)
+      real(dp), intent(in) :: values(:), step_size
+      integer, intent(in) :: direction
+      real(dp) :: r(size(values))
+      type(tridiag_t) :: g
+      g = strang_operator%generator(direction)
+      r = values + step_size*g%apply(values)
+   end function strang_diffusion
+
+   subroutine tv_evaluate(self, time, grid, coefficients)
+      class(time_varying_provider_t), intent(in) :: self
+      real(dp), intent(in) :: time
+      type(grid1d_t), intent(in) :: grid
+      type(pde1d_coefficients_t), intent(out) :: coefficients
+      real(dp), allocatable :: vol(:)
+      vol = 0.2_dp + 0.1_dp*time + 0.05_dp*tanh(grid%nodes)
+      coefficients%variance = 0.5_dp*vol*vol
+      coefficients%drift = 0.03_dp - coefficients%variance
+      allocate (coefficients%discount(grid%size()))
+      coefficients%discount = 0.02_dp + 0.01_dp*time
+   end subroutine tv_evaluate
+end module reference_providers
+
+program test_python_reference
+   use stochvolmodels
+   use reference_providers
+   implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(4) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(6) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
-                                              'test/reference/python_prepared.txt']
+                                              'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
+                                              'test/reference/python_jumps.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -21,6 +57,8 @@ program test_python_reference
    call controlled_cases()
    call calib_cases()
    call prepared_cases()
+   call pde_cases()
+   call jump_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -390,6 +428,325 @@ contains
       end if
       if (.not. ok) write (*, '(a)') 'preparation failed: '//msg
    end subroutine prepare
+
+   !> C-order flattening of an (nx, ny) array, as numpy ravel
+   function c_order(v) result(f)
+      real(dp), intent(in) :: v(:, :)
+      real(dp) :: f(size(v))
+      f = reshape(transpose(v), [size(v)])
+   end function c_order
+
+   subroutine compare_scaled(key, got, rtol)
+      character(len=*), intent(in) :: key
+      real(dp), intent(in) :: got(:), rtol
+      call compare(key, got, rtol, rtol*max(maxval(abs(got)), 1e-300_dp))
+   end subroutine compare_scaled
+
+   subroutine pde_cases()
+      type(grid1d_t) :: g, ax
+      type(tensor_grid2d_t) :: g2
+      type(pde1d_solver_t) :: s1
+      type(pde2d_adi_solver_t) :: s2
+      type(static_provider_1d_t) :: p1
+      type(static_provider_2d_t) :: p2
+      type(time_varying_provider_t) :: tv
+      type(pde_solution_1d_t) :: sol
+      type(pde_solution_2d_t) :: sol2
+      type(boundary_set_2d_t) :: natural, bounds
+      type(pde_diagnostics_2d_t) :: d2
+      type(logsv_pde_pricer_t) :: lp
+      type(logsv_pde_result_t) :: lr
+      type(local_vol_pde_pricer_t) :: vp
+      type(local_vol_pde_result_t) :: vr
+      type(local_vol_surface_t) :: surface
+      type(option_chain_t) :: chain
+      real(dp), allocatable :: payoff(:), xm(:, :), ym(:, :), payoff2(:, :), dg(:)
+      character(len=*), parameter :: schemes(3) = [character(len=20) :: 'douglas', 'craig_sneyd', 'hundsdorfer_verwer']
+      integer :: k, renorm
+      if (.not. has_key('pde1_heat_values')) then
+         call compare('pde1_heat_values', [0.0_dp], 0.0_dp, 0.0_dp)
+         return
+      end if
+      ! 1-D forward heat equation
+      g = grid1d_uniform(-1.0_dp, 1.0_dp, 101)
+      p1%coefficients = pde1d_constant_coefficients(101, 0.02_dp, 0.0_dp, 0.0_dp)
+      p1%is_time_dependent = .false.
+      sol = s1%solve(g, p1, pair_natural(), PDE_FORWARD, linspace(0.0_dp, 0.25_dp, 65), g%project_delta(0.0_dp), &
+                     save_times=[0.125_dp])
+      call compare_scaled('pde1_heat_values', sol%values, 1e-10_dp)
+      call compare_scaled('pde1_heat_saved', sol%saved_values(:, 1), 1e-10_dp)
+      call check_diag1('pde1_heat_diag', sol%diagnostics(size(sol%diagnostics)))
+      ! 1-D backward Black call, Dirichlet
+      g = grid1d_concentrated(-2.0_dp, 2.0_dp, 201, 0.0_dp, 0.15_dp)
+      payoff = max(exp(g%nodes) - 1.0_dp, 0.0_dp)
+      p1%coefficients = pde1d_constant_coefficients(201, 0.02_dp, -0.02_dp, 0.0_dp)
+      s1%config%theta = 0.5_dp
+      sol = s1%solve(g, p1, pair_dirichlet(0.0_dp, payoff(201)), PDE_BACKWARD, linspace(0.0_dp, 0.5_dp, 129), payoff)
+      call compare_scaled('pde1_black_values', sol%values, 1e-10_dp)
+      ! time-dependent coefficients, linear extrapolation
+      s1%config%coefficient_evaluation = EVAL_STEP_START
+      sol = s1%solve(g, tv, pair_linear_extrapolation(), PDE_BACKWARD, linspace(0.0_dp, 1.0_dp, 41), payoff)
+      call compare_scaled('pde1_linear_values', sol%values, 1e-10_dp)
+      call check_diag1('pde1_linear_diag', sol%diagnostics(size(sol%diagnostics)))
+      ! forward with discount and a strong drift
+      g = grid1d_concentrated(-1.5_dp, 1.5_dp, 61, 0.1_dp, 0.3_dp)
+      p1%coefficients%variance = spread(0.001_dp, 1, 61)
+      p1%coefficients%drift = 2.0_dp*sin(3.0_dp*g%nodes)
+      p1%coefficients%discount = spread(0.05_dp, 1, 61)
+      s1 = pde1d_solver_t()
+      s1%config%theta = 0.7_dp
+      do renorm = 0, 1
+         s1%density_policy%renormalize = renorm == 1
+         sol = s1%solve(g, p1, pair_natural(), PDE_FORWARD, linspace(0.0_dp, 0.3_dp, 31), g%project_delta(0.1_dp))
+         call compare_scaled('pde1_drift_values_'//achar(48 + renorm), sol%values, 1e-10_dp)
+         call check_diag1('pde1_drift_diag_'//achar(48 + renorm), sol%diagnostics(size(sol%diagnostics)))
+      end do
+
+      ! 2-D forward Gaussian with covariance
+      g2 = new_tensor_grid2d(grid1d_uniform(-1.0_dp, 1.0_dp, 41), grid1d_uniform(-1.0_dp, 1.0_dp, 31))
+      p2%coefficients = pde2d_constant_coefficients(41, 31, 0.02_dp, 0.01_dp, 0.045_dp, -0.02_dp, -0.03_dp, 0.0_dp)
+      p2%is_time_dependent = .false.
+      natural%x = pair_natural(); natural%y = pair_natural()
+      do k = 1, 3
+         s2 = pde2d_adi_solver_t()
+         s2%config%scheme = k
+         sol2 = s2%solve(g2, p2, natural, PDE_FORWARD, 0.1_dp*linspace(0.0_dp, 1.0_dp, 17)**2, &
+                         g2%project_delta(0.0_dp, 0.0_dp))
+         d2 = sol2%diagnostics(size(sol2%diagnostics))
+         call compare_scaled('pde2_fwd_'//trim(schemes(k)), c_order(sol2%values), 1e-10_dp)
+         call compare('pde2_fwd_diag_'//trim(schemes(k)), [d2%mass, d2%mean_x, d2%mean_y, d2%variance_x, &
+                      d2%variance_y, d2%covariance_xy, d2%x_left_boundary_rate], 1e-9_dp, 1e-14_dp)
+      end do
+      ! 2-D with discount on a nonuniform grid, forward and backward
+      g2 = new_tensor_grid2d(grid1d_concentrated(-1.0_dp, 1.2_dp, 37, 0.0_dp, 0.3_dp), &
+                             grid1d_concentrated(0.0_dp, 2.0_dp, 29, 0.5_dp, 0.4_dp))
+      xm = g2%x_mesh(); ym = g2%y_mesh()
+      p2%coefficients = pde2d_coefficients_t(0.5_dp*ym**2*0.3_dp, -0.5_dp*ym**2*0.3_dp + 0.01_dp, &
+                                             0.2_dp*ym**2 + 0.01_dp, 1.5_dp*(0.5_dp - ym), -0.2_dp*ym**2*0.5_dp, &
+                                             0.03_dp + 0.01_dp*xm**2)
+      call finalize_coefficients_2d(p2%coefficients)
+      payoff2 = max(exp(xm) - 1.0_dp, 0.0_dp)*(1.0_dp + 0.1_dp*ym)
+      bounds%x = boundary_pair_t(dirichlet_boundary(0.0_dp), linear_extrapolation_boundary())
+      bounds%y = pair_linear_extrapolation()
+      do k = 1, 3
+         s2 = pde2d_adi_solver_t()
+         s2%config%scheme = k
+         s2%config%theta = 0.6_dp
+         sol2 = s2%solve(g2, p2, natural, PDE_FORWARD, linspace(0.0_dp, 0.5_dp, 21), g2%project_delta(0.1_dp, 0.5_dp))
+         d2 = sol2%diagnostics(size(sol2%diagnostics))
+         call compare_scaled('pde2_disc_'//trim(schemes(k)), c_order(sol2%values), 1e-10_dp)
+         call compare('pde2_disc_diag_'//trim(schemes(k)), [d2%mass, d2%expected_mass, d2%negative_mass, &
+                      real(d2%one_sided_x_nodes, dp), real(d2%one_sided_y_nodes, dp)], 1e-9_dp, 1e-12_dp)
+         sol2 = s2%solve(g2, p2, bounds, PDE_BACKWARD, linspace(0.0_dp, 0.5_dp, 21), payoff2)
+         call compare_scaled('pde2_back_'//trim(schemes(k)), c_order(sol2%values), 1e-10_dp)
+      end do
+
+      ! LogSV forward-density pricer: one week on a supplied grid
+      chain = new_option_chain([7.0_dp/365.0_dp], [100.0_dp], [vec_t([95.0_dp, 100.0_dp, 105.0_dp])], &
+                               [cvec_t(['P ', 'C ', 'C '])], discfactors=[0.98_dp])
+      lp%grid = new_tensor_grid2d(grid1d_concentrated(-0.8_dp, 0.8_dp, 121, 0.0_dp, 0.2_dp*sqrt(7.0_dp/365.0_dp)), &
+                                  grid1d_concentrated(0.0_dp, 0.8_dp, 61, 0.2_dp, 0.05_dp))
+      lp%has_grid = .true.
+      lp%steps_per_interval = [64]
+      lr = lp%price_chain_detailed(chain, logsv_params(0.2_dp, 0.2_dp, 2.0_dp, 2.0_dp, -0.5_dp, 0.7_dp))
+      call compare('pde_logsv_week', lr%prices(1)%v, 1e-9_dp, 1e-10_dp)
+      call compare('pde_logsv_week_diag', [lr%expiries(1)%mass, lr%expiries(1)%normalized_forward, &
+                   lr%expiries(1)%negative_mass, lr%expiries(1)%max_parity_error, &
+                   lr%boundary_mass(1)%absolute_total, lr%peak_negative_mass()], 1e-6_dp, 1e-14_dp)
+      ! default grid, two expiries
+      chain = new_option_chain([0.25_dp, 1.0_dp], [100.0_dp, 102.0_dp], [vec_t([85.0_dp, 100.0_dp, 115.0_dp]), &
+                               vec_t([70.0_dp, 100.0_dp, 140.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'P ', 'C '])], discfactors=[0.99_dp, 0.96_dp])
+      lp = logsv_pde_pricer_t()
+      lp%steps_per_interval = [48, 32]
+      g2 = logsv_pde_default_grid(logsv_params(0.4_dp, 0.35_dp, 2.0_dp, 3.0_dp, -0.4_dp, 0.9_dp), chain)
+      call compare('pde_logsv_grid', [g2%x%nodes, g2%y%nodes], 1e-13_dp, 1e-15_dp)
+      lr = lp%price_chain_detailed(chain, logsv_params(0.4_dp, 0.35_dp, 2.0_dp, 3.0_dp, -0.4_dp, 0.9_dp))
+      call compare('pde_logsv_chain', flatten(lr%prices), 1e-9_dp, 1e-10_dp)
+      call compare('pde_logsv_chain_iv', flatten(lr%implied_vols), 1e-8_dp, 1e-10_dp)
+      call compare('pde_logsv_chain_diag', [lr%expiries(1)%mass, lr%expiries(1)%normalized_forward, &
+                   lr%expiries(1)%negative_mass, lr%expiries(1)%max_parity_error, lr%expiries(2)%mass, &
+                   lr%expiries(2)%normalized_forward, lr%expiries(2)%negative_mass, lr%expiries(2)%max_parity_error], &
+                   1e-6_dp, 1e-14_dp)
+
+      ! local volatility
+      ax = grid1d_uniform(-0.5_dp, 0.5_dp, 5)
+      surface = new_local_vol_surface([0.25_dp, 1.0_dp], ax, reshape([0.30_dp, 0.28_dp, 0.25_dp, 0.24_dp, 0.22_dp, &
+                                      0.21_dp, 0.21_dp, 0.20_dp, 0.22_dp, 0.205_dp], [2, 5]))
+      chain = new_option_chain([0.5_dp, 1.0_dp], [100.0_dp, 101.0_dp], [vec_t([80.0_dp, 100.0_dp, 120.0_dp]), &
+                               vec_t([75.0_dp, 101.0_dp, 130.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'C ', 'C '])], discfactors=[0.98_dp, 0.95_dp])
+      do k = 1, 2
+         vp = local_vol_pde_pricer_t(steps_per_interval=40)
+         if (k == 2) vp%theta = 0.5_dp
+         vr = vp%price_chain_detailed(chain, surface)
+         dg = [vr%expiries(1)%mass, vr%expiries(1)%normalized_forward, vr%expiries(1)%negative_mass, &
+               vr%expiries(1)%max_parity_error, vr%expiries(2)%mass, vr%expiries(2)%normalized_forward, &
+               vr%expiries(2)%negative_mass, vr%expiries(2)%max_parity_error, vr%peak_negative_mass, &
+               real(size(vr%steps), dp)]
+         if (k == 1) then
+            call compare('pde_lv_start', flatten(vr%prices), 1e-9_dp, 1e-10_dp)
+            call compare('pde_lv_start_diag', dg, 1e-6_dp, 1e-14_dp)
+         else
+            call compare('pde_lv_cn', flatten(vr%prices), 1e-9_dp, 1e-10_dp)
+            call compare('pde_lv_cn_diag', dg, 1e-6_dp, 1e-14_dp)
+         end if
+      end do
+      ax = new_grid1d(100.0_dp*exp(linspace(-0.6_dp, 0.6_dp, 7)))
+      surface = new_local_vol_surface([1.0_dp], ax, reshape(0.2_dp + 0.05_dp*linspace(1.0_dp, -1.0_dp, 7), [1, 7]), &
+                                      COORD_LEVEL)
+      chain = new_option_chain([0.5_dp, 1.0_dp], [100.0_dp, 100.0_dp], [vec_t([90.0_dp, 100.0_dp, 110.0_dp]), &
+                               vec_t([80.0_dp, 100.0_dp, 125.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'C ', 'C '])], discfactors=[0.98_dp, 0.95_dp])
+      vp = local_vol_pde_pricer_t(steps_per_interval=40)
+      vr = vp%price_chain_detailed(chain, surface)
+      call compare('pde_lv_level', flatten(vr%prices), 1e-9_dp, 1e-10_dp)
+   end subroutine pde_cases
+
+   subroutine check_diag1(key, dd)
+      character(len=*), intent(in) :: key
+      type(pde_diagnostics_t), intent(in) :: dd
+      real(dp) :: m, e, nm
+      m = dd%mass; e = dd%expected_mass; nm = dd%negative_mass
+      if (m /= m) m = 0.0_dp
+      if (e /= e) e = 0.0_dp
+      if (nm /= nm) nm = 0.0_dp
+      call compare(key, [m, e, nm, real(dd%one_sided_nodes, dp), dd%left_boundary_residual, &
+                   dd%right_boundary_residual], 1e-10_dp, 1e-14_dp)
+   end subroutine check_diag1
+
+   subroutine jump_cases()
+      type(grid1d_t) :: g, level, gx, gy
+      type(tensor_grid2d_t) :: tensor, tg
+      type(translation_jump_t) :: jump, lj
+      type(jump_step_result_t) :: r
+      type(exponential_jump_kernel_t) :: k, kx, ky, kd, kyz
+      type(exponential_jump_process_t) :: process, process2
+      type(static_provider_1d_t) :: p1
+      type(static_provider_2d_t) :: p2
+      type(pde1d_solver_t) :: s1
+      type(pde2d_adi_solver_t) :: s2
+      type(pde_solution_1d_t) :: sol
+      type(pde_solution_2d_t) :: sol2
+      type(boundary_set_2d_t) :: natural
+      type(prepared_forward_steps_t) :: pfs
+      real(dp), allocatable :: density(:), payoff(:), tv(:, :), v2(:, :), w(:), state(:)
+      real(dp) :: tail, peak
+      real(dp), parameter :: means(4) = [0.0_dp, 0.36_dp, 5.0_dp, 37.2_dp]
+      character(len=5), parameter :: sides(2) = ['down ', 'up   '], exteriors(2) = ['clamp', 'zero ']
+      integer :: i, j, dirn
+      if (.not. has_key('jump_pdtrc')) then
+         call compare('jump_pdtrc', [0.0_dp], 0.0_dp, 0.0_dp)
+         return
+      end if
+      call compare('jump_pdtrc', [pdtrc(0, 0.3_dp), pdtrc(3, 0.3_dp), pdtrc(5, 5.0_dp), pdtrc(12, 5.0_dp), &
+                   pdtrc(40, 37.2_dp), pdtrc(80, 37.2_dp)], 1e-13_dp, 0.0_dp)
+      do i = 1, 4
+         call poisson_weights(means(i), 1e-14_dp, 10000, w, tail)
+         call compare('jump_weights_'//achar(47 + i), [real(size(w), dp), tail, w], 1e-12_dp, 1e-300_dp)
+      end do
+      call compare('jump_compensator', [log_forward_jump_compensator(0.9_dp, -0.35_dp), &
+                   log_forward_jump_compensator(2.0_dp, 1e-7_dp)], 1e-14_dp, 0.0_dp)
+      g = grid1d_concentrated(-3.0_dp, 3.0_dp, 121, 0.2_dp, 0.5_dp)
+      density = exp(-0.5_dp*(g%nodes/0.3_dp)**2)
+      payoff = max(exp(g%nodes) - 1.0_dp, 0.0_dp)
+      jump = new_translation_jump(g, 0.9_dp, -0.35_dp)
+      do dirn = 1, 2
+         if (dirn == PDE_FORWARD) then
+            r = jump%poisson_step(density, PDE_FORWARD, 0.8_dp)
+            call compare_scaled('jump_translation_fwd', r%values, 1e-12_dp)
+            call compare('jump_translation_fwd_diag', [real(r%diagnostics%poisson_terms, dp), &
+                         r%diagnostics%truncated_probability, r%diagnostics%mass_change, &
+                         r%diagnostics%first_moment_change, r%diagnostics%lower_boundary_mass_change, &
+                         r%diagnostics%negative_mass], 1e-10_dp, 1e-14_dp)
+         else
+            r = jump%poisson_step(payoff, PDE_BACKWARD, 0.8_dp)
+            call compare_scaled('jump_translation_bwd', r%values, 1e-12_dp)
+         end if
+      end do
+      level = new_grid1d(linspace(0.0_dp, 3.0_dp, 61))
+      lj = new_translation_jump(level, 1.5_dp, 0.2_dp, JUMP_LEVEL_MULTIPLICATIVE)
+      r = lj%explicit_step(exp(-level%nodes), PDE_FORWARD, 0.5_dp)
+      call compare_scaled('jump_level_explicit', r%values, 1e-12_dp)
+      r = lj%translation_step(level%nodes**2, PDE_BACKWARD)
+      call compare_scaled('jump_level_translate_bwd', r%values, 1e-12_dp)
+      tensor = new_tensor_grid2d(grid1d_uniform(-1.0_dp, 1.0_dp, 9), g)
+      allocate (tv(9, 121))
+      do i = 1, 9
+         tv(i, :) = (1.0_dp + real(i - 1, dp)/8.0_dp)*density
+      end do
+      tv = spread(linspace(1.0_dp, 2.0_dp, 9), 2, 121)*spread(density, 1, 9)
+      call compare_scaled('jump_tensor_y', c_order(jump%poisson_step_tensor(tv, tensor, 2, PDE_FORWARD, 0.3_dp)), &
+                          1e-12_dp)
+      call compare_scaled('jump_tensor_gen', c_order(jump%apply_tensor_generator(tv, tensor, 2, PDE_BACKWARD)), &
+                          1e-12_dp)
+      do i = 1, 2
+         do j = 1, 2
+            k = new_exponential_jump_kernel(g, 4.0_dp, i, j)
+            call compare_scaled('jump_kernel_'//trim(sides(i))//'_'//trim(exteriors(j)), &
+                                [k%apply_vector(payoff, PDE_BACKWARD), k%apply_vector(density, PDE_FORWARD), &
+                                 k%exterior_mass(density)], 1e-12_dp)
+         end do
+      end do
+      gx = grid1d_concentrated(-1.0_dp, 1.0_dp, 11, 0.0_dp, 0.4_dp)
+      gy = grid1d_uniform(0.0_dp, 2.0_dp, 7)
+      kx = new_exponential_jump_kernel(gx, 3.0_dp, JUMP_DOWN, EXTERIOR_ZERO)
+      ky = new_exponential_jump_kernel(gy, 5.0_dp, JUMP_UP, EXTERIOR_CLAMP)
+      v2 = spread(exp(-gx%nodes**2), 2, 7)*spread(1.0_dp + gy%nodes, 1, 11)
+      call compare_scaled('jump_common', [c_order(apply_common_exponential_jump(v2, kx, ky, PDE_FORWARD)), &
+                          c_order(apply_common_exponential_jump(v2, kx, ky, PDE_BACKWARD))], 1e-12_dp)
+
+      ! exponential jumps in the 1-D solver
+      kd = new_exponential_jump_kernel(g, 6.0_dp, JUMP_DOWN, EXTERIOR_ZERO)
+      process = new_exponential_jump_process(g, x_kernel=kd, x_intensity=1.2_dp)
+      p1%coefficients = pde1d_constant_coefficients(121, 0.02_dp, -0.02_dp + 1.2_dp*(1.0_dp - 6.0_dp/7.0_dp), 0.01_dp)
+      p1%is_time_dependent = .false.
+      s1%config%theta = 0.5_dp
+      sol = s1%solve(g, p1, pair_natural(), PDE_FORWARD, linspace(0.0_dp, 0.5_dp, 21), g%project_delta(0.0_dp), &
+                     jump=process)
+      associate (d => sol%diagnostics(size(sol%diagnostics)))
+         call compare_scaled('jump_solver1_fwd', [sol%values, d%jump_killed_mass, d%jump_truncated_probability, &
+                             d%expected_mass], 1e-11_dp)
+      end associate
+      sol = s1%solve(g, p1, pair_dirichlet(0.0_dp, payoff(121)), PDE_BACKWARD, linspace(0.0_dp, 0.5_dp, 21), payoff, &
+                     jump=process)
+      call compare_scaled('jump_solver1_bwd', sol%values, 1e-11_dp)
+      ! exponential jumps in the 2-D solver
+      tg = new_tensor_grid2d(gx, gy)
+      kyz = new_exponential_jump_kernel(gy, 5.0_dp, JUMP_UP, EXTERIOR_ZERO)
+      process2 = new_exponential_jump_process(gx, gy, kx, 0.7_dp, kyz, 0.4_dp, 0.5_dp)
+      p2%coefficients = pde2d_constant_coefficients(11, 7, 0.03_dp, -0.01_dp, 0.05_dp, 0.02_dp, 0.01_dp, 0.02_dp)
+      p2%is_time_dependent = .false.
+      natural%x = pair_natural(); natural%y = pair_natural()
+      s2%config%theta = 0.6_dp
+      sol2 = s2%solve(tg, p2, natural, PDE_FORWARD, linspace(0.0_dp, 0.4_dp, 11), tg%project_delta(0.0_dp, 1.0_dp), &
+                      jump=process2)
+      associate (d => sol2%diagnostics(size(sol2%diagnostics)))
+         call compare_scaled('jump_solver2_fwd', [c_order(sol2%values), d%jump_killed_mass, &
+                             d%jump_truncated_probability, d%expected_mass, d%mass], 1e-11_dp)
+      end associate
+      sol2 = s2%solve(tg, p2, natural, PDE_BACKWARD, linspace(0.0_dp, 0.4_dp, 11), v2, jump=process2)
+      call compare_scaled('jump_solver2_bwd', c_order(sol2%values), 1e-11_dp)
+      do i = 0, 1
+         p2%coefficients = pde2d_constant_coefficients(11, 7, 0.03_dp, -0.01_dp, 0.05_dp, 0.02_dp, 0.01_dp, &
+                                                       0.02_dp*i)
+         sol2 = s2%solve(tg, p2, natural, PDE_FORWARD, linspace(0.0_dp, 0.4_dp, 11), &
+                         tg%project_delta(0.1_dp, 1.0_dp), forward_x_jump=fixed_x_jump_t(1.3_dp, -0.15_dp))
+         associate (d => sol2%diagnostics(size(sol2%diagnostics)))
+            call compare_scaled('jump_fixed_x_'//achar(48 + i), [c_order(sol2%values), d%jump_clamped_mass, &
+                                d%expected_mass], 1e-11_dp)
+         end associate
+      end do
+      ! prepared forward steps and a Strang split step
+      p1%coefficients = pde1d_constant_coefficients(121, 0.02_dp, -0.02_dp, 0.0_dp)
+      pfs = new_prepared_forward_steps(g, p1, pair_natural())
+      state = g%project_delta(0.0_dp)
+      peak = pfs%advance([0.0_dp, 0.01_dp, 0.02_dp, 0.05_dp, 0.08_dp, 0.11_dp], 0.5_dp, state)
+      call compare_scaled('jump_prepared_forward', [state, peak], 1e-12_dp)
+      strang_operator = build_operator1d(g, p1%coefficients, pair_natural())
+      call compare_scaled('jump_strang', strang_split_step(density, PDE_FORWARD, 0.05_dp, jump, strang_diffusion), &
+                          1e-12_dp)
+   end subroutine jump_cases
 
    logical function has_key(key)
       character(len=*), intent(in) :: key

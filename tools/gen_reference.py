@@ -8,6 +8,8 @@ SECTION is one of
     controlled  controlled Fourier quadrature prices, plans and calibration Jacobians
     calib       legacy and controlled calibrations (slow: scipy solve_ivp per node)
     prepared    prepared Fourier grids: scenario prices, state sensitivities, forward greeks, refinement
+    pde         finite-difference solvers (1-D theta, 2-D ADI) and the LogSV and local-vol PDE pricers
+    jumps       PDE jump operators: translations, exponential marks, Poisson processes in the solvers
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -256,9 +258,270 @@ def section_prepared():
     attempt("pl_inv_greeks", lambda: grid.forward_greeks(inv, delta_atol=1e-4, gamma_atol=1e-4))
 
 
+class TimeVaryingProvider1D:
+    """Time-dependent 1-D coefficients used by the pde section."""
+
+    is_time_dependent = True
+
+    def evaluate(self, time, grid):
+        from stochvolmodels.pde_solvers import PDE1DCoefficients
+        vol = 0.2 + 0.1 * time + 0.05 * np.tanh(grid.nodes)
+        variance = 0.5 * vol * vol
+        return PDE1DCoefficients(variance, 0.03 - variance, np.full(grid.size, 0.02 + 0.01 * time))
+
+
+def section_pde():
+    from stochvolmodels.pde_solvers import (
+        ADIConfig, ADIScheme, BoundaryCondition1D, BoundaryPair1D, BoundarySet2D, BoundarySide,
+        DensityPolicy, Grid1D, PDE1DCoefficients, PDE1DSolver, PDE2DADISolver, PDE2DCoefficients,
+        PDEDirection, StaticCoefficientProvider1D, StaticCoefficientProvider2D, TensorGrid2D,
+        TimeStepConfig, CoefficientEvaluation,
+    )
+    from stochvolmodels.pricers.logsv_pde_pricer import LogSvPdePricer
+    from stochvolmodels.pricers.local_vol_pde_pricer import LocalVolPdePricer
+    from stochvolmodels.models.lsv.local_vol import LocalVolSurface, CoordinateSystem
+
+    def diag1(key, sol):
+        d = sol.diagnostics[-1]
+        put(key, [d.mass if d.mass is not None else 0.0, d.expected_mass if d.expected_mass is not None else 0.0,
+                  d.negative_mass if d.negative_mass is not None else 0.0, d.one_sided_nodes,
+                  d.left_boundary_residual, d.right_boundary_residual])
+
+    # 1-D forward heat equation (theta = 1)
+    grid = Grid1D.uniform(-1.0, 1.0, 101)
+    coefficients = PDE1DCoefficients.constant(grid.size, 0.02, 0.0, 0.0)
+    sol = PDE1DSolver().solve(grid, StaticCoefficientProvider1D(coefficients), BoundaryPair1D.natural(),
+                              PDEDirection.FORWARD, np.linspace(0.0, 0.25, 65), grid.project_delta(0.0),
+                              save_times=(0.125,))
+    put("pde1_heat_values", sol.values)
+    put("pde1_heat_saved", sol.saved_states[0].values)
+    diag1("pde1_heat_diag", sol)
+    # 1-D backward Black call with Dirichlet boundaries (Crank-Nicolson)
+    grid = Grid1D.concentrated(-2.0, 2.0, 201, center=0.0, scale=0.15)
+    payoff = np.maximum(np.exp(grid.nodes) - 1.0, 0.0)
+    coefficients = PDE1DCoefficients.constant(grid.size, 0.02, -0.02, 0.0)
+    sol = PDE1DSolver(TimeStepConfig(theta=0.5)).solve(
+        grid, StaticCoefficientProvider1D(coefficients), BoundaryPair1D.dirichlet(0.0, payoff[-1]),
+        PDEDirection.BACKWARD, np.linspace(0.0, 0.5, 129), payoff)
+    put("pde1_black_values", sol.values)
+    # 1-D backward with time-dependent coefficients and linear extrapolation
+    sol = PDE1DSolver(TimeStepConfig(theta=0.5, coefficient_evaluation=CoefficientEvaluation.STEP_START)).solve(
+        grid, TimeVaryingProvider1D(), BoundaryPair1D.linear_extrapolation(), PDEDirection.BACKWARD,
+        np.linspace(0.0, 1.0, 41), payoff)
+    put("pde1_linear_values", sol.values)
+    diag1("pde1_linear_diag", sol)
+    # 1-D forward with discount and a strong drift (monotone fallback), renormalized
+    grid = Grid1D.concentrated(-1.5, 1.5, 61, center=0.1, scale=0.3)
+    coefficients = PDE1DCoefficients(np.full(61, 0.001), 2.0 * np.sin(3 * grid.nodes), np.full(61, 0.05))
+    for renorm in (False, True):
+        sol = PDE1DSolver(TimeStepConfig(theta=0.7), DensityPolicy(renormalize=renorm)).solve(
+            grid, StaticCoefficientProvider1D(coefficients), BoundaryPair1D.natural(), PDEDirection.FORWARD,
+            np.linspace(0.0, 0.3, 31), grid.project_delta(0.1))
+        put(f"pde1_drift_values_{int(renorm)}", sol.values)
+        diag1(f"pde1_drift_diag_{int(renorm)}", sol)
+
+    # 2-D forward Gaussian with covariance (Douglas, theta 0.5) on a small grid
+    grid = TensorGrid2D(Grid1D.uniform(-1.0, 1.0, 41), Grid1D.uniform(-1.0, 1.0, 31))
+    coefficients = PDE2DCoefficients.constant(grid.shape, 0.02, 0.01, 0.045, -0.02, -0.03, 0.0)
+    natural = BoundarySet2D(BoundaryPair1D.natural(), BoundaryPair1D.natural())
+    for scheme in ADIScheme:
+        sol = PDE2DADISolver(ADIConfig(scheme=scheme)).solve(
+            grid, StaticCoefficientProvider2D(coefficients), natural, PDEDirection.FORWARD,
+            0.1 * np.linspace(0.0, 1.0, 17) ** 2, grid.project_delta(0.0, 0.0))
+        d = sol.diagnostics[-1]
+        put(f"pde2_fwd_{scheme.value}", sol.values.ravel())
+        put(f"pde2_fwd_diag_{scheme.value}", [d.mass, d.mean_x, d.mean_y, d.variance_x, d.variance_y,
+                                               d.covariance_xy, d.x_left_boundary_rate])
+    # 2-D forward with discount on a nonuniform grid
+    grid = TensorGrid2D(Grid1D.concentrated(-1.0, 1.2, 37, 0.0, 0.3), Grid1D.concentrated(0.0, 2.0, 29, 0.5, 0.4))
+    xm, ym = grid.x_mesh, grid.y_mesh
+    coefficients = PDE2DCoefficients(0.5 * ym**2 * 0.3, -0.5 * ym**2 * 0.3 + 0.01, 0.2 * ym**2 + 0.01,
+                                     1.5 * (0.5 - ym), -0.2 * ym**2 * 0.5, 0.03 + 0.01 * xm**2)
+    for scheme in ADIScheme:
+        sol = PDE2DADISolver(ADIConfig(theta=0.6, scheme=scheme)).solve(
+            grid, StaticCoefficientProvider2D(coefficients), natural, PDEDirection.FORWARD,
+            np.linspace(0.0, 0.5, 21), grid.project_delta(0.1, 0.5))
+        d = sol.diagnostics[-1]
+        put(f"pde2_disc_{scheme.value}", sol.values.ravel())
+        put(f"pde2_disc_diag_{scheme.value}", [d.mass, d.expected_mass, d.negative_mass, d.one_sided_x_nodes,
+                                                d.one_sided_y_nodes])
+        # backward with Dirichlet x and linear-extrapolation y boundaries
+        payoff = np.maximum(np.exp(xm) - 1.0, 0.0) * (1.0 + 0.1 * ym)
+        bounds = BoundarySet2D(BoundaryPair1D(BoundaryCondition1D.dirichlet(0.0, BoundarySide.LEFT),
+                                              BoundaryCondition1D.linear_extrapolation(BoundarySide.RIGHT)),
+                               BoundaryPair1D.linear_extrapolation())
+        sol = PDE2DADISolver(ADIConfig(theta=0.6, scheme=scheme)).solve(
+            grid, StaticCoefficientProvider2D(coefficients), bounds, PDEDirection.BACKWARD,
+            np.linspace(0.0, 0.5, 21), payoff)
+        put(f"pde2_back_{scheme.value}", sol.values.ravel())
+
+    # LogSV forward-density pricer
+    maturity = 7.0 / 365.0
+    strikes = np.array([95.0, 100.0, 105.0])
+    kinds = np.array(["P", "C", "C"])
+    chain = OptionChain(ttms=np.array([maturity]), forwards=np.array([100.0]), discfactors=np.array([0.98]),
+                        strikes_ttms=(strikes,), optiontypes_ttms=(kinds,), ids=np.array(["1w"]))
+    params = LogSvParams(sigma0=0.2, theta=0.2, kappa1=2.0, kappa2=2.0, beta=-0.5, volvol=0.7)
+    grid = TensorGrid2D(Grid1D.concentrated(-0.8, 0.8, 121, 0.0, 0.2 * np.sqrt(maturity)),
+                        Grid1D.concentrated(0.0, 0.8, 61, 0.2, 0.05))
+    res = LogSvPdePricer(grid=grid, steps_per_interval=64).price_chain_detailed(chain, params)
+    e = res.expiries[0]
+    put("pde_logsv_week", res.prices[0])
+    put("pde_logsv_week_diag", [e.mass, e.normalized_forward, e.negative_mass, e.max_parity_error,
+                                e.boundary_mass.absolute_total, res.peak_negative_mass])
+    chain2 = OptionChain(ttms=np.array([0.25, 1.0]), forwards=np.array([100.0, 102.0]),
+                         discfactors=np.array([0.99, 0.96]),
+                         strikes_ttms=(np.array([85.0, 100.0, 115.0]), np.array([70.0, 100.0, 140.0])),
+                         optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "P", "C"])),
+                         ids=np.array(["3m", "1y"]))
+    params = LogSvParams(sigma0=0.4, theta=0.35, kappa1=2.0, kappa2=3.0, beta=-0.4, volvol=0.9)
+    pricer = LogSvPdePricer(steps_per_interval=[48, 32])
+    res = pricer.price_chain_detailed(chain2, params)
+    from stochvolmodels.pricers.logsv_pde_pricer import _default_grid
+    g = _default_grid(params, chain2)
+    put("pde_logsv_grid", np.r_[g.x.nodes, g.y.nodes])
+    put("pde_logsv_chain", flat(res.prices))
+    put("pde_logsv_chain_iv", flat(res.implied_vols))
+    put("pde_logsv_chain_diag", [v for e in res.expiries for v in
+                                 (e.mass, e.normalized_forward, e.negative_mass, e.max_parity_error)])
+
+    # local-volatility pricer: two buckets, default grid and start-up; level coordinates
+    axis = Grid1D.uniform(-0.5, 0.5, 5)
+    surface = LocalVolSurface(np.array([0.25, 1.0]), axis,
+                              np.array([[0.30, 0.25, 0.22, 0.21, 0.22], [0.28, 0.24, 0.21, 0.20, 0.205]]))
+    chain3 = OptionChain(ttms=np.array([0.5, 1.0]), forwards=np.array([100.0, 101.0]),
+                         discfactors=np.array([0.98, 0.95]),
+                         strikes_ttms=(np.array([80.0, 100.0, 120.0]), np.array([75.0, 101.0, 130.0])),
+                         optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "C", "C"])),
+                         ids=np.array(["6m", "1y"]))
+    for theta in (None, 0.5):
+        res = LocalVolPdePricer(steps_per_interval=40, theta=theta).price_chain_detailed(chain3, surface)
+        tag = "start" if theta is None else "cn"
+        put(f"pde_lv_{tag}", flat(res.prices))
+        put(f"pde_lv_{tag}_diag", [v for e in res.expiries for v in
+                                   (e.mass, e.normalized_forward, e.negative_mass, e.max_parity_error)] +
+            [res.peak_negative_mass, len(res.steps)])
+    level_axis = Grid1D(100.0 * np.exp(np.linspace(-0.6, 0.6, 7)))
+    level = LocalVolSurface(np.array([1.0]), level_axis, np.full((1, 7), 0.2) + 0.05 * np.linspace(1, -1, 7)[None, :],
+                            CoordinateSystem.LEVEL)
+    chain4 = OptionChain(ttms=np.array([0.5, 1.0]), forwards=np.array([100.0, 100.0]),
+                         discfactors=np.array([0.98, 0.95]),
+                         strikes_ttms=(np.array([90.0, 100.0, 110.0]), np.array([80.0, 100.0, 125.0])),
+                         optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "C", "C"])),
+                         ids=np.array(["6m", "1y"]))
+    res = LocalVolPdePricer(steps_per_interval=40).price_chain_detailed(chain4, level)
+    put("pde_lv_level", flat(res.prices))
+
+
+def section_jumps():
+    from collections import namedtuple
+    from scipy.special import pdtrc
+    from stochvolmodels.pde_solvers import (
+        ADIConfig, BoundaryPair1D, BoundarySet2D, Grid1D, PDE1DCoefficients, PDE1DSolver, PDE2DADISolver,
+        PDE2DCoefficients, PDEDirection, StaticCoefficientProvider1D, StaticCoefficientProvider2D,
+        TensorGrid2D, TimeStepConfig, TranslationJump, JumpCoordinate, ExponentialJumpKernel,
+        ExponentialJumpProcess, apply_common_exponential_jump, strang_split_step,
+        log_forward_jump_compensator,
+    )
+    from stochvolmodels.pde_solvers.jumps import _poisson_weights
+    from stochvolmodels.pde_solvers.operators_1d import Operator1D
+    from stochvolmodels.pde_solvers._prepared_forward import PreparedForwardSteps
+    F, B = PDEDirection.FORWARD, PDEDirection.BACKWARD
+
+    put("jump_pdtrc", [pdtrc(k, m) for k, m in ((0, 0.3), (3, 0.3), (5, 5.0), (12, 5.0), (40, 37.2), (80, 37.2))])
+    for i, m in enumerate((0.0, 0.36, 5.0, 37.2)):
+        w, tail = _poisson_weights(m, 1e-14, 10000)
+        put(f"jump_weights_{i}", np.r_[len(w), tail, w])
+    put("jump_compensator", [log_forward_jump_compensator(0.9, -0.35), log_forward_jump_compensator(2.0, 1e-7)])
+
+    grid = Grid1D.concentrated(-3.0, 3.0, 121, 0.2, 0.5)
+    density = np.exp(-0.5 * (grid.nodes / 0.3) ** 2)
+    payoff = np.maximum(np.exp(grid.nodes) - 1.0, 0.0)
+    jump = TranslationJump(grid, 0.9, -0.35)
+    for tag, v, d in (("fwd", density, F), ("bwd", payoff, B)):
+        r = jump.poisson_step(v, d, 0.8)
+        dg = r.diagnostics
+        put(f"jump_translation_{tag}", r.values)
+        put(f"jump_translation_{tag}_diag", [dg.poisson_terms, dg.truncated_probability,
+                                             dg.mass_change or 0.0, dg.first_moment_change or 0.0,
+                                             dg.lower_boundary_mass_change or 0.0, dg.negative_mass or 0.0])
+    level = Grid1D(np.linspace(0.0, 3.0, 61))
+    lj = TranslationJump(level, 1.5, 0.2, JumpCoordinate.LEVEL_MULTIPLICATIVE)
+    put("jump_level_explicit", lj.explicit_step(np.exp(-level.nodes), F, 0.5).values)
+    put("jump_level_translate_bwd", lj.translation_step(level.nodes ** 2, B).values)
+    tensor = TensorGrid2D(Grid1D.uniform(-1.0, 1.0, 9), grid)
+    tv = np.outer(np.linspace(1.0, 2.0, 9), density)
+    put("jump_tensor_y", jump.poisson_step_tensor(tv, tensor, axis=1, direction=F, step_size=0.3).ravel())
+    put("jump_tensor_gen", jump.apply_tensor_generator(tv, tensor, axis=1, direction=B).ravel())
+
+    for side in ("down", "up"):
+        for exterior in ("clamp", "zero"):
+            k = ExponentialJumpKernel(grid, 4.0, side=side, exterior=exterior)
+            put(f"jump_kernel_{side}_{exterior}", np.r_[k.apply(payoff, B), k.apply(density, F),
+                                                        k.exterior_mass(density)])
+    gx = Grid1D.concentrated(-1.0, 1.0, 11, 0.0, 0.4)
+    gy = Grid1D.uniform(0.0, 2.0, 7)
+    kx = ExponentialJumpKernel(gx, 3.0, side="down", exterior="zero")
+    ky = ExponentialJumpKernel(gy, 5.0, side="up", exterior="clamp")
+    v2 = np.outer(np.exp(-gx.nodes ** 2), 1.0 + gy.nodes)
+    put("jump_common", np.r_[apply_common_exponential_jump(v2, kx, ky, F).ravel(),
+                             apply_common_exponential_jump(v2, kx, ky, B).ravel()])
+
+    # exponential jumps in the 1-D solver
+    kd = ExponentialJumpKernel(grid, 6.0, side="down", exterior="zero")
+    process = ExponentialJumpProcess(grid, x_kernel=kd, x_intensity=1.2)
+    coefficients = PDE1DCoefficients.constant(grid.size, 0.02, -0.02 + 1.2 * (1 - 6.0 / 7.0), 0.01)
+    provider = StaticCoefficientProvider1D(coefficients)
+    sol = PDE1DSolver(TimeStepConfig(theta=0.5)).solve(grid, provider, BoundaryPair1D.natural(), F,
+                                                       np.linspace(0.0, 0.5, 21), grid.project_delta(0.0),
+                                                       jump=process)
+    d = sol.diagnostics[-1]
+    put("jump_solver1_fwd", np.r_[sol.values, d.jump_killed_mass, d.jump_truncated_probability, d.expected_mass])
+    sol = PDE1DSolver(TimeStepConfig(theta=0.5)).solve(grid, provider, BoundaryPair1D.dirichlet(0.0, payoff[-1]), B,
+                                                       np.linspace(0.0, 0.5, 21), payoff, jump=process)
+    put("jump_solver1_bwd", sol.values)
+    # exponential jumps in the 2-D solver, common and individual clocks
+    tg = TensorGrid2D(gx, gy)
+    kyz = ExponentialJumpKernel(gy, 5.0, side="up", exterior="zero")
+    process2 = ExponentialJumpProcess(tg, x_kernel=kx, x_intensity=0.7, y_kernel=kyz, y_intensity=0.4,
+                                      common_intensity=0.5)
+    coefficients = PDE2DCoefficients.constant(tg.shape, 0.03, -0.01, 0.05, 0.02, 0.01, 0.02)
+    natural = BoundarySet2D(BoundaryPair1D.natural(), BoundaryPair1D.natural())
+    sol = PDE2DADISolver(ADIConfig(theta=0.6)).solve(tg, StaticCoefficientProvider2D(coefficients), natural, F,
+                                                     np.linspace(0.0, 0.4, 11), tg.project_delta(0.0, 1.0),
+                                                     jump=process2)
+    d = sol.diagnostics[-1]
+    put("jump_solver2_fwd", np.r_[sol.values.ravel(), d.jump_killed_mass, d.jump_truncated_probability,
+                                  d.expected_mass, d.mass])
+    sol = PDE2DADISolver(ADIConfig(theta=0.6)).solve(tg, StaticCoefficientProvider2D(coefficients), natural, B,
+                                                     np.linspace(0.0, 0.4, 11), v2, jump=process2)
+    put("jump_solver2_bwd", sol.values.ravel())
+    # forward fixed x jump in the 2-D solver
+    FixedJump = namedtuple("FixedJump", "intensity jump_size")
+    for i, disc in enumerate((0.0, 0.02)):
+        coefficients = PDE2DCoefficients.constant(tg.shape, 0.03, -0.01, 0.05, 0.02, 0.01, disc)
+        sol = PDE2DADISolver(ADIConfig(theta=0.6)).solve(tg, StaticCoefficientProvider2D(coefficients), natural, F,
+                                                         np.linspace(0.0, 0.4, 11), tg.project_delta(0.1, 1.0),
+                                                         forward_x_jump=FixedJump(1.3, -0.15))
+        d = sol.diagnostics[-1]
+        put(f"jump_fixed_x_{i}", np.r_[sol.values.ravel(), d.jump_clamped_mass, d.expected_mass])
+    # prepared forward steps and a Strang split step
+    coefficients = PDE1DCoefficients.constant(grid.size, 0.02, -0.02, 0.0)
+    steps = PreparedForwardSteps(grid, StaticCoefficientProvider1D(coefficients), BoundaryPair1D.natural())
+    state = np.array(grid.project_delta(0.0))
+    peak = steps.advance(np.r_[0.0, 0.01, 0.02, 0.05, 0.08, 0.11], 0.5, state)
+    put("jump_prepared_forward", np.r_[state, peak])
+    op = Operator1D.build(grid, coefficients, BoundaryPair1D.natural())
+
+    def diffusion(v, direction, h):
+        return v + h * op.generator(direction).apply(v)
+
+    put("jump_strang", strang_split_step(density, F, 0.05, jump, diffusion))
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
         {"core": section_core, "controlled": section_controlled, "calib": section_calib,
-         "prepared": section_prepared}[section]()
+         "prepared": section_prepared, "pde": section_pde, "jumps": section_jumps}[section]()
     print(f"wrote section {section} to {path}")
