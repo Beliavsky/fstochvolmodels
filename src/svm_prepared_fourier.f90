@@ -11,9 +11,9 @@
 !> plug in through prepared_model_t: affine coefficients per expiry and frequency, and
 !> the state basis giving log M = coefficients . basis(state).
 !>
-!> Differences from Python: a query's fourier settings replace all preparation premium
-!> tolerances (price_atol, price_atol_quotes, price_rtol, time_values) instead of
-!> overriding only the keys supplied; errors are returned through ok/msg.
+!> A query's fourier_overrides_t changes only the premium tolerances it allocates
+!> (price_atol or price_atol_quotes, price_rtol, time_values), as Python merges only the keys
+!> of its fourier dict into the preparation defaults. Errors are returned through ok/msg.
 !>
 !> Original Python code Copyright (c) 2024 Artur Sepp, MIT License.
 module svm_prepared_fourier
@@ -66,6 +66,14 @@ module svm_prepared_fourier
       !> strike-aligned tolerance inputs of a premium row (for queries reusing them)
       real(dp), allocatable :: atol_quotes(:), time_values(:)
    end type prepared_quote_t
+
+   !> premium tolerance overrides of a query (Python fourier={...} keys): only allocated
+   !> components replace the preparation defaults; price_atol_quotes and time_values hold one
+   !> strike-aligned vector per query maturity
+   type, public :: fourier_overrides_t
+      real(dp), allocatable :: price_atol, price_rtol
+      type(vec_t), allocatable :: price_atol_quotes(:), time_values(:)
+   end type fourier_overrides_t
 
    !> reusable handle: fixed dynamics, measure and maturities; samples(e, j, k) are the
    !> coefficients at expiry e and plan node j
@@ -451,24 +459,41 @@ contains
       end if
    end function expiry_index
 
-   !> premium rows for the quotes (_quote_requests): with fourier, its premium tolerances;
-   !> otherwise the preparation defaults, strike-aligned ones taken from an identical prepared row
-   subroutine quote_requests(self, quotes, state, rows, ok, msg, fourier)
+   !> premium rows for the quotes (_quote_requests): the preparation defaults (unless
+   !> use_defaults is false) updated with the allocated overrides; strike-aligned defaults are
+   !> taken from an identical prepared row
+   subroutine quote_requests(self, quotes, state, rows, ok, msg, overrides, use_defaults)
       type(prepared_fourier_grid_t), intent(in) :: self
       type(option_chain_t), intent(in) :: quotes
       real(dp), intent(in) :: state
       type(prepared_quote_t), allocatable, intent(out) :: rows(:)
       logical, intent(out) :: ok
       character(len=:), allocatable, intent(out) :: msg
-      type(fourier_settings_t), intent(in), optional :: fourier
+      type(fourier_overrides_t), intent(in), optional :: overrides
+      logical, intent(in), optional :: use_defaults
       type(prepared_quote_t) :: probe
-      type(fourier_settings_t) :: st
+      type(fourier_settings_t) :: st, dflt
       integer :: i, e, j, orig
+      logical :: defaults, atol_aligned, tv_aligned
       character(len=40) :: buf
       ok = .true.
       msg = ''
+      defaults = .true.
+      if (present(use_defaults)) defaults = use_defaults
       if (size(quotes%ttms) == 0) then
          ok = .false.; msg = 'supply at least one prepared maturity'; return
+      end if
+      if (present(overrides)) then
+         if (allocated(overrides%price_atol_quotes)) then
+            if (size(overrides%price_atol_quotes) /= size(quotes%ttms)) then
+               ok = .false.; msg = 'price_atol_quotes needs one vector per maturity'; return
+            end if
+         end if
+         if (allocated(overrides%time_values)) then
+            if (size(overrides%time_values) /= size(quotes%ttms)) then
+               ok = .false.; msg = 'time_values needs one vector per maturity'; return
+            end if
+         end if
       end if
       allocate (rows(size(quotes%ttms)))
       do i = 1, size(quotes%ttms)
@@ -477,44 +502,70 @@ contains
             write (buf, '(g0)') quotes%ttms(i)
             ok = .false.; msg = 'maturity '//trim(buf)//' was not prepared'; return
          end if
-         if (present(fourier)) then
-            rows(i) = settings_row(fourier, i, e, quotes%forwards(i), quotes%discfactors(i), quotes%strikes_ttms(i)%v, &
-                                   quotes%optiontypes_ttms(i)%v, state, QTY_PRICE)
-            cycle
-         end if
-         ! preparation defaults: scalars transfer, strike-aligned vectors need an identical row
-         st%price_atol = self%controls%price_atol
-         st%price_rtol = self%controls%price_rtol
+         ! defaults
          if (allocated(st%price_atol_quotes)) deallocate (st%price_atol_quotes)
          if (allocated(st%time_values)) deallocate (st%time_values)
-         probe = make_row(e, quotes%forwards(i), quotes%discfactors(i), quotes%strikes_ttms(i)%v, &
-                          quotes%optiontypes_ttms(i)%v, state, QTY_PRICE, 1.0_dp, 0.0_dp)
-         orig = 0
-         do j = 1, size(self%quotes)
-            if (self%quotes(j)%quantity == QTY_PRICE .and. rows_match(self%quotes(j), probe)) then
-               orig = j
-               exit
-            end if
-         end do
-         if (allocated(self%controls%price_atol_quotes)) then
-            if (orig == 0) then
-               ok = .false.; msg = 'supply strike-aligned price_atol for the new quotes'; return
-            end if
-            if (.not. allocated(self%quotes(orig)%atol_quotes)) then
-               ok = .false.; msg = 'supply strike-aligned price_atol for the new quotes'; return
-            end if
-            allocate (st%price_atol_quotes(1))
-            st%price_atol_quotes(1)%v = self%quotes(orig)%atol_quotes
+         if (defaults) then
+            st%price_atol = self%controls%price_atol
+            st%price_rtol = self%controls%price_rtol
+            atol_aligned = allocated(self%controls%price_atol_quotes)
+            tv_aligned = allocated(self%controls%time_values)
+         else
+            st%price_atol = dflt%price_atol
+            st%price_rtol = 0.0_dp
+            atol_aligned = .false.
+            tv_aligned = .false.
          end if
-         if (allocated(self%controls%time_values) .and. st%price_rtol /= 0.0_dp) then
-            if (orig == 0) then
-               ok = .false.; msg = 'supply strike-aligned time_values for the new quotes'; return
+         ! overrides of the given keys
+         if (present(overrides)) then
+            if (allocated(overrides%price_atol)) then
+               st%price_atol = overrides%price_atol
+               atol_aligned = .false.
             end if
-            if (.not. allocated(self%quotes(orig)%time_values)) then
-               ok = .false.; msg = 'supply strike-aligned time_values for the new quotes'; return
+            if (allocated(overrides%price_atol_quotes)) then
+               allocate (st%price_atol_quotes(1))
+               st%price_atol_quotes(1)%v = overrides%price_atol_quotes(i)%v
+               atol_aligned = .false.
             end if
-            allocate (st%time_values(1))
-            st%time_values(1)%v = self%quotes(orig)%time_values
+            if (allocated(overrides%price_rtol)) st%price_rtol = overrides%price_rtol
+            if (allocated(overrides%time_values)) then
+               allocate (st%time_values(1))
+               st%time_values(1)%v = overrides%time_values(i)%v
+               tv_aligned = .false.
+            end if
+         end if
+         if (tv_aligned .and. st%price_rtol == 0.0_dp) tv_aligned = .false.
+         ! strike-aligned defaults need an identical prepared row
+         if (atol_aligned .or. tv_aligned) then
+            probe = make_row(e, quotes%forwards(i), quotes%discfactors(i), quotes%strikes_ttms(i)%v, &
+                             quotes%optiontypes_ttms(i)%v, state, QTY_PRICE, 1.0_dp, 0.0_dp)
+            orig = 0
+            do j = 1, size(self%quotes)
+               if (self%quotes(j)%quantity == QTY_PRICE .and. rows_match(self%quotes(j), probe)) then
+                  orig = j
+                  exit
+               end if
+            end do
+            if (atol_aligned) then
+               if (orig == 0) then
+                  ok = .false.; msg = 'supply strike-aligned price_atol for the new quotes'; return
+               end if
+               if (.not. allocated(self%quotes(orig)%atol_quotes)) then
+                  ok = .false.; msg = 'supply strike-aligned price_atol for the new quotes'; return
+               end if
+               allocate (st%price_atol_quotes(1))
+               st%price_atol_quotes(1)%v = self%quotes(orig)%atol_quotes
+            end if
+            if (tv_aligned) then
+               if (orig == 0) then
+                  ok = .false.; msg = 'supply strike-aligned time_values for the new quotes'; return
+               end if
+               if (.not. allocated(self%quotes(orig)%time_values)) then
+                  ok = .false.; msg = 'supply strike-aligned time_values for the new quotes'; return
+               end if
+               allocate (st%time_values(1))
+               st%time_values(1)%v = self%quotes(orig)%time_values
+            end if
          end if
          if (st%price_rtol /= 0.0_dp .and. .not. allocated(st%time_values)) then
             ok = .false.; msg = 'relative tolerance needs a time value per strike'; return
@@ -534,13 +585,13 @@ contains
       type(prepared_quote_t), allocatable, intent(out) :: rows(:)
       logical, intent(out) :: ok
       character(len=:), allocatable, intent(out) :: msg
-      type(fourier_settings_t) :: st
+      type(fourier_overrides_t) :: ov
       integer :: i
       if (.not. is_finite(atol) .or. atol <= 0.0_dp) then
          ok = .false.; msg = name//' must be a strictly positive finite scalar'; return
       end if
-      st%price_atol = atol
-      call quote_requests(self, quotes, state, rows, ok, msg, st)
+      ov%price_atol = atol
+      call quote_requests(self, quotes, state, rows, ok, msg, ov, use_defaults=.false.)
       if (.not. ok) return
       do i = 1, size(rows)
          rows(i)%quantity = quantity
@@ -571,7 +622,7 @@ contains
 
    !> discounted premiums of new quotes at prepared maturities with no transform evaluations.
    !> state: initial volatility (LogSV sigma0) or variance (Heston v0), default the preparation
-   !> state. fourier: premium tolerances replacing the preparation defaults.
+   !> state. fourier: premium tolerance overrides merged into the preparation defaults.
    !> A failed resolution or tail check returns ok = .false.; use refined_for.
    subroutine grid_price_chain(self, quotes, prices, ok, msg, state, fourier)
       class(prepared_fourier_grid_t), intent(in) :: self
@@ -580,7 +631,7 @@ contains
       logical, intent(out) :: ok
       character(len=:), allocatable, intent(out) :: msg
       real(dp), intent(in), optional :: state
-      type(fourier_settings_t), intent(in), optional :: fourier
+      type(fourier_overrides_t), intent(in), optional :: fourier
       type(prepared_quote_t), allocatable :: rows(:)
       real(dp) :: s
       s = chosen_state(self, state)
@@ -656,7 +707,7 @@ contains
       logical, intent(out) :: ok
       character(len=:), allocatable, intent(out) :: msg
       real(dp), intent(in), optional :: state, sensitivity_atol, delta_atol, gamma_atol
-      type(fourier_settings_t), intent(in), optional :: fourier
+      type(fourier_overrides_t), intent(in), optional :: fourier
       type(prepared_quote_t), allocatable :: requests(:), extra(:), additional(:)
       real(dp) :: s
       integer :: i

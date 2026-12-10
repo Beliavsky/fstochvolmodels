@@ -60,7 +60,10 @@ call risk%state_sensitivity(chain, vegas, ok, msg, atol=1e-7_dp) ! d premium / d
 call risk%forward_greeks(chain, deltas, gammas, ok, msg, delta_atol=1e-7_dp, gamma_atol=1e-7_dp)
 ```
 
-`heston_prepare_fourier` is the Heston counterpart, with the state `v0`.
+`heston_prepare_fourier` is the Heston counterpart, with the state `v0`. Query tolerances are set
+with a `fourier_overrides_t`; only its allocated components (`price_atol`, `price_rtol`,
+`price_atol_quotes`, `time_values`) replace the preparation defaults, as Python merges the keys
+of its `fourier` dict.
 
 The PDE solvers propagate a density forward or a value backward on nonuniform grids. A LogSV
 chain priced by one forward ADI solve of the joint law of (log(S/F), sigma):
@@ -193,8 +196,6 @@ Python.
 ## Not translated
 
 * The semi-analytic fixed-point and stiff BDF options of the affine-expansion ODE solver.
-* In prepared-grid queries, a `fourier` argument replaces all preparation premium tolerances;
-  Python merges only the keys given.
 * Rough LogSV, LSV and Dupire fitters, factor HJM rates,
   estimation and forecasting, plotting, data
   fetching and the paper replication scripts.

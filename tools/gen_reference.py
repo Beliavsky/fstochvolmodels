@@ -215,7 +215,7 @@ def attempt(key, fn):
     """Store the values, or a failure flag when a prepared-grid check fails."""
     try:
         values = fn()
-    except fq.QuadratureError:
+    except (fq.QuadratureError, ValueError):
         put(f"{key}_fail", [1.0])
         return
     if isinstance(values, tuple):
@@ -255,6 +255,8 @@ def section_prepared():
         aligned = pricer.prepare_fourier(seed, params, fourier={"price_atol": [np.full(5, 1e-7), np.full(5, 1e-7)]})
         put_grid(f"{tag}_aligned", aligned)
         attempt(f"{tag}_aligned_price_seed", lambda: aligned.price_chain(seed))
+        attempt(f"{tag}_aligned_merge", lambda: aligned.price_chain(seed, fourier={"price_rtol": 0.0}))
+        attempt(f"{tag}_aligned_merge_new", lambda: aligned.price_chain(new, fourier={"price_rtol": 0.0}))
     # inverse measure LogSV slice with inverse option codes
     params = LOGSV_SETS["alt"]
     inv = OptionChain.slice_to_chain(0.5, 1.0, np.array([0.8, 0.9, 1.0, 1.1, 1.2, 1.3]),

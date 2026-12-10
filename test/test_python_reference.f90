@@ -350,7 +350,8 @@ contains
       character(len=2), parameter :: types(5) = ['P ', 'P ', 'C ', 'C ', 'C ']
       type(option_chain_t) :: seed, new, inv
       type(prepared_fourier_grid_t) :: grid, risk, tight, aligned
-      type(fourier_settings_t) :: fs_tight, fs_9, fs_aligned
+      type(fourier_overrides_t) :: fs_tight, fs_9, fs_rtol
+      type(fourier_settings_t) :: fs_aligned
       type(vec_t), allocatable :: v(:), d(:), gm(:)
       character(len=:), allocatable :: msg, tag
       logical :: ok
@@ -362,6 +363,7 @@ contains
       end if
       fs_tight%price_atol = 1e-12_dp
       fs_9%price_atol = 1e-9_dp
+      fs_rtol%price_rtol = 0.0_dp
       fs_aligned%price_atol_quotes = [vec_t(spread(1e-7_dp, 1, 5)), vec_t(spread(1e-7_dp, 1, 5))]
       do c = 1, 2
          if (c == 1) then
@@ -411,6 +413,10 @@ contains
          call check_grid(tag//'_aligned', aligned)
          call aligned%price_chain(seed, v, ok, msg)
          call check(tag//'_aligned_price_seed', ok, msg, v, 1e-9_dp, patol)
+         call aligned%price_chain(seed, v, ok, msg, fourier=fs_rtol)
+         call check(tag//'_aligned_merge', ok, msg, v, 1e-9_dp, patol)
+         call aligned%price_chain(new, v, ok, msg, fourier=fs_rtol)
+         call check(tag//'_aligned_merge_new', ok, msg, v, 1e-9_dp, patol)
       end do
       inv = slice_to_chain(0.5_dp, 1.0_dp, [0.8_dp, 0.9_dp, 1.0_dp, 1.1_dp, 1.2_dp, 1.3_dp], &
                            ['IP', 'IP', 'IC', 'C ', 'P ', 'IC'], 0.98_dp)
