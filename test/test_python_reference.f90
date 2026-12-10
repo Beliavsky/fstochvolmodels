@@ -1,5 +1,5 @@
 !> Compare fstochvolmodels with reference values written by the Python package
-!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps}.txt.
+!> (tools/gen_reference.py) into test/reference/python_{core,controlled,calib,prepared,pde,jumps,lsv}.txt.
 !> A missing file or key is reported as SKIP.
 module reference_providers
    use stochvolmodels
@@ -40,10 +40,10 @@ program test_python_reference
    use reference_providers
    implicit none
    integer :: n_fail = 0, n_pass = 0, n_skip = 0
-   character(len=*), parameter :: files(6) = [character(len=40) :: 'test/reference/python_core.txt', &
+   character(len=*), parameter :: files(7) = [character(len=40) :: 'test/reference/python_core.txt', &
                                               'test/reference/python_controlled.txt', 'test/reference/python_calib.txt', &
                                               'test/reference/python_prepared.txt', 'test/reference/python_pde.txt', &
-                                              'test/reference/python_jumps.txt']
+                                              'test/reference/python_jumps.txt', 'test/reference/python_lsv.txt']
    type(option_chain_t) :: btc, uni, qchain
 
    btc = get_btc_test_chain_data()
@@ -59,6 +59,7 @@ program test_python_reference
    call prepared_cases()
    call pde_cases()
    call jump_cases()
+   call lsv_cases()
 
    write (*, '(/,a,i0,a,i0,a,i0)') 'reference tests passed: ', n_pass, ', failed: ', n_fail, ', skipped: ', n_skip
    if (n_fail > 0) error stop 1
@@ -747,6 +748,126 @@ contains
       call compare_scaled('jump_strang', strang_split_step(density, PDE_FORWARD, 0.05_dp, jump, strang_diffusion), &
                           1e-12_dp)
    end subroutine jump_cases
+
+   !> LSV model queries, the LSV path of the LogSV PDE pricer and parametric local vol
+   subroutine lsv_cases()
+      type(leverage_surface_t) :: surface, lev
+      type(lsv_model_t) :: model
+      type(logsv_params_t) :: params, prm
+      type(fixed_log_forward_jump_t) :: jump
+      type(tensor_grid2d_t) :: small, g2
+      type(pde2d_coefficients_t) :: c
+      type(option_chain_t) :: chain, chain3
+      type(logsv_pde_pricer_t) :: lp
+      type(parametric_local_vol_t) :: f(5)
+      type(local_vol_surface_t) :: lv
+      type(local_vol_pde_pricer_t) :: vp
+      type(local_vol_pde_result_t) :: vr
+      real(dp), allocatable :: v(:), knots(:), ends(:), loadings(:)
+      real(dp) :: points(5), times(7), x(5)
+      character(len=8), parameter :: names(5) = [character(len=8) :: 'flat', 'skew', 'smile', 'product', 'wing']
+      integer :: i
+
+      surface = new_leverage_surface([0.25_dp, 1.0_dp], grid1d_uniform(-1.0_dp, 1.0_dp, 5), &
+                                     transpose(reshape([1.3_dp, 1.1_dp, 1.0_dp, 0.95_dp, 0.9_dp, &
+                                                        1.2_dp, 1.05_dp, 1.0_dp, 0.97_dp, 0.94_dp], [5, 2])))
+      points = [-1.5_dp, -0.3_dp, 0.0_dp, 0.45_dp, 1.2_dp]
+      call compare('lsv_surface_eval', [surface%evaluate(0.0_dp, points), surface%evaluate(0.25_dp, points), &
+                   surface%evaluate(0.3_dp, points), surface%evaluate(2.0_dp, points)], 1e-15_dp, 1e-15_dp)
+
+      params = logsv_params(0.40_dp, 0.34_dp, 2.0_dp, 3.0_dp, -0.40_dp, 0.65_dp)
+      call params%set_vol_backbone([0.1_dp, 0.5_dp, 2.0_dp], [1.1_dp, 0.9_dp, 1.0_dp])
+      jump = fixed_log_forward_jump_t(intensity=0.6_dp, jump_size=-0.12_dp)
+      model = new_lsv_model(params, surface, jump)
+      times = [0.0_dp, 0.1_dp, 0.2_dp, 0.25_dp, 0.6_dp, 1.5_dp, 3.0_dp]
+      call compare('lsv_knots', model%time_knots(), 1e-15_dp, 1e-15_dp)
+      v = [(model%volatility_scale(times(i)), i = 1, 7)]
+      call compare('lsv_scale', v, 1e-15_dp, 1e-15_dp)
+      v = [(model%max_return_loading(times(i)), i = 1, 7)]
+      call compare('lsv_max_loading', v, 1e-15_dp, 0.0_dp)
+      call compare('lsv_loading', [model%return_loading(0.2_dp, points), model%return_loading(0.6_dp, points), &
+                   model%return_loading(3.0_dp, points)], 1e-15_dp, 1e-15_dp)
+      call compare('lsv_compensator', [jump_compensator(jump)], 1e-15_dp, 0.0_dp)
+      small = new_tensor_grid2d(grid1d_uniform(-1.0_dp, 1.0_dp, 5), new_grid1d([0.0_dp, 0.2_dp, 0.4_dp, 0.8_dp]))
+      c = model%continuous_coefficients(0.6_dp, small)
+      call compare('lsv_coefficients', [c_order(c%variance_x), c_order(c%drift_x), c_order(c%variance_y), &
+                   c_order(c%drift_y), c_order(c%covariance_xy)], 1e-14_dp, 1e-16_dp)
+
+      chain = new_option_chain([0.25_dp, 1.0_dp], [100.0_dp, 102.0_dp], [vec_t([85.0_dp, 100.0_dp, 115.0_dp]), &
+                               vec_t([70.0_dp, 100.0_dp, 140.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'P ', 'C '])], discfactors=[0.99_dp, 0.96_dp])
+      params = logsv_params(0.4_dp, 0.35_dp, 2.0_dp, 3.0_dp, -0.4_dp, 0.9_dp)
+
+      lp = logsv_pde_pricer_t(steps_per_interval=[40, 24])
+      call lsv_pde_case('lsv_unit', lp, new_lsv_model(params), chain)
+
+      prm = params
+      call prm%set_vol_backbone([0.1_dp, 0.5_dp, 2.0_dp], [1.15_dp, 0.9_dp, 1.05_dp])
+      model = new_lsv_model(prm)
+      knots = model%time_knots()
+      ends = union_sorted(pack(knots, knots > 0.0_dp .and. knots < 1.0_dp), [0.25_dp, 1.0_dp])
+      loadings = [(model%max_return_loading(ends(i)), i = 1, size(ends))]
+      g2 = logsv_pde_default_grid(model%params, chain, maxval(loadings), maxval(loadings, mask=ends <= 0.25_dp))
+      call compare('lsv_backbone_grid', [g2%x%nodes, g2%y%nodes], 1e-13_dp, 1e-15_dp)
+      lp = logsv_pde_pricer_t(steps_per_interval=[32, 24])
+      call lsv_pde_case('lsv_backbone', lp, model, chain)
+
+      lev = new_leverage_surface([0.1_dp, 0.5_dp, 1.0_dp], grid1d_uniform(-1.5_dp, 1.5_dp, 7), &
+                                 transpose(reshape([1.25_dp, 1.15_dp, 1.05_dp, 1.0_dp, 0.96_dp, 0.93_dp, 0.9_dp, &
+                                                    1.2_dp, 1.1_dp, 1.03_dp, 1.0_dp, 0.97_dp, 0.95_dp, 0.93_dp, &
+                                                    1.15_dp, 1.08_dp, 1.02_dp, 1.0_dp, 0.98_dp, 0.96_dp, 0.95_dp], [7, 3])))
+      lp = logsv_pde_pricer_t(steps_per_interval=[20], quadratic_start=.false.)
+      lp%grid = new_tensor_grid2d(grid1d_concentrated(-2.0_dp, 2.0_dp, 81, 0.0_dp, 0.2_dp), &
+                                  grid1d_concentrated(0.0_dp, 2.0_dp, 51, 0.4_dp, 0.1_dp))
+      lp%has_grid = .true.
+      call lsv_pde_case('lsv_surface', lp, new_lsv_model(prm, lev), chain)
+
+      model = new_lsv_model(params, jump=fixed_log_forward_jump_t(intensity=0.8_dp, jump_size=-0.15_dp))
+      g2 = logsv_pde_default_grid(params, chain, 1.0_dp, jump=model%jump)
+      call compare('lsv_jump_grid', [g2%x%nodes, g2%y%nodes], 1e-13_dp, 1e-15_dp)
+      lp = logsv_pde_pricer_t(steps_per_interval=[32, 24])
+      call lsv_pde_case('lsv_jump', lp, model, chain)
+
+      ! parametric local volatility
+      x = [-0.8_dp, -0.2_dp, 0.0_dp, 0.3_dp, 0.9_dp]
+      f(1) = new_parametric_local_vol(LV_FLAT, [0.25_dp])
+      f(2) = new_parametric_local_vol(LV_SKEW, [0.25_dp, -2.0_dp], weight=0.3_dp)
+      f(3) = new_parametric_local_vol(LV_SMILE, [0.2_dp, 1.5_dp])
+      f(4) = new_parametric_local_vol(LV_PRODUCT, [0.22_dp, -1.5_dp, 1.2_dp])
+      f(5) = new_parametric_local_vol(LV_WING, [0.2_dp, -0.1_dp, 0.15_dp, 0.3_dp, 0.1_dp])
+      do i = 1, 5
+         call compare('plv_'//trim(names(i)), [f(i)%evaluate(x), f(i)%half_variance(x)], 1e-14_dp, 1e-16_dp)
+      end do
+      lv = local_vol_surface_from_parametric_slices([0.5_dp, 1.0_dp], grid1d_uniform(-1.0_dp, 1.0_dp, 9), [f(2), f(4)])
+      call compare('plv_surface', c_order(lv%values), 1e-14_dp, 1e-16_dp)
+      chain3 = new_option_chain([0.5_dp, 1.0_dp], [100.0_dp, 101.0_dp], [vec_t([80.0_dp, 100.0_dp, 120.0_dp]), &
+                                vec_t([75.0_dp, 101.0_dp, 130.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                                cvec_t(['P ', 'C ', 'C '])], discfactors=[0.98_dp, 0.95_dp])
+      vp = local_vol_pde_pricer_t(steps_per_interval=40)
+      vr = vp%price_chain_detailed(chain3, lv)
+      call compare('plv_prices', flatten(vr%prices), 1e-9_dp, 1e-10_dp)
+   end subroutine lsv_cases
+
+   subroutine lsv_pde_case(key, pricer, m, chain)
+      character(len=*), intent(in) :: key
+      type(logsv_pde_pricer_t), intent(in) :: pricer
+      type(lsv_model_t), intent(in) :: m
+      type(option_chain_t), intent(in) :: chain
+      type(logsv_pde_result_t) :: r
+      real(dp), allocatable :: dg(:)
+      integer :: e
+      r = pricer%price_chain_detailed(chain, m)
+      call compare(key//'_prices', flatten(r%prices), 1e-9_dp, 1e-10_dp)
+      allocate (dg(0))
+      do e = 1, 2
+         dg = [dg, r%expiries(e)%mass, r%expiries(e)%normalized_forward, r%expiries(e)%negative_mass, &
+               r%expiries(e)%max_parity_error, r%boundary_mass(e)%absolute_total]
+      end do
+      dg = [dg, r%peak_negative_mass(), real(size(r%steps), dp)]
+      call compare(key//'_diag', dg, 1e-6_dp, 1e-14_dp)
+      call compare(key//'_clamped', [sum(r%steps%jump_clamped_mass, mask=r%steps%jump_clamped_mass == &
+                                         r%steps%jump_clamped_mass)], 1e-6_dp, 1e-18_dp)
+   end subroutine lsv_pde_case
 
    logical function has_key(key)
       character(len=*), intent(in) :: key

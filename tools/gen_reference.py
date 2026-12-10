@@ -10,6 +10,8 @@ SECTION is one of
     prepared    prepared Fourier grids: scenario prices, state sensitivities, forward greeks, refinement
     pde         finite-difference solvers (1-D theta, 2-D ADI) and the LogSV and local-vol PDE pricers
     jumps       PDE jump operators: translations, exponential marks, Poisson processes in the solvers
+    lsv         LSV model: leverage surfaces, backbones and fixed log-forward jumps in LogSvPdePricer;
+                parametric local-volatility formulas
 
 Each output line is ``key n v1 ... vn``. The Fortran test test/test_python_reference.f90
 rebuilds each case and compares.
@@ -519,9 +521,111 @@ def section_jumps():
     put("jump_strang", strang_split_step(density, F, 0.05, jump, diffusion))
 
 
+def section_lsv():
+    from stochvolmodels.pde_solvers import Grid1D, TensorGrid2D
+    from stochvolmodels.models.lsv import LeverageSurface, LeverageExtrapolation, FixedLogForwardJump, LSVModel
+    from stochvolmodels.models.lsv.local_vol import (
+        LocalVolFamily, ParametricLocalVolFormula, LocalVolSurface)
+    from stochvolmodels.pricers.logsv_pde_pricer import LogSvPdePricer, _default_grid
+    from stochvolmodels.pricers.local_vol_pde_pricer import LocalVolPdePricer
+
+    # leverage surface: bucket selection and clamped interpolation
+    axis = Grid1D.uniform(-1.0, 1.0, 5)
+    surface = LeverageSurface(np.array([0.25, 1.0]), axis,
+                              np.array([[1.3, 1.1, 1.0, 0.95, 0.9], [1.2, 1.05, 1.0, 0.97, 0.94]]))
+    points = np.array([-1.5, -0.3, 0.0, 0.45, 1.2])
+    put("lsv_surface_eval", np.concatenate([surface.evaluate(t, points) for t in (0.0, 0.25, 0.3, 2.0)]))
+
+    # model queries and continuous coefficients with a jump compensator
+    pb = backbone_params()
+    jump = FixedLogForwardJump(intensity=0.6, jump_size=-0.12)
+    model = LSVModel.from_params(pb, surface, jump=jump)
+    times = (0.0, 0.1, 0.2, 0.25, 0.6, 1.5, 3.0)
+    put("lsv_knots", model.time_knots)
+    put("lsv_scale", [model.volatility_scale(t) for t in times])
+    put("lsv_max_loading", [model.max_return_loading(t) for t in times])
+    put("lsv_loading", np.concatenate([model.return_loading(t, points) for t in (0.2, 0.6, 3.0)]))
+    put("lsv_compensator", [jump.compensator])
+    small = TensorGrid2D(Grid1D.uniform(-1.0, 1.0, 5), Grid1D(np.array([0.0, 0.2, 0.4, 0.8])))
+    c = model.continuous_coefficients(0.6, small)
+    put("lsv_coefficients", np.concatenate([np.broadcast_to(a, small.shape).ravel() for a in
+                                            (c.variance_x, c.drift_x, c.variance_y, c.drift_y,
+                                             c.covariance_xy)]))
+
+    chain = OptionChain(ttms=np.array([0.25, 1.0]), forwards=np.array([100.0, 102.0]),
+                        discfactors=np.array([0.99, 0.96]),
+                        strikes_ttms=(np.array([85.0, 100.0, 115.0]), np.array([70.0, 100.0, 140.0])),
+                        optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "P", "C"])),
+                        ids=np.array(["3m", "1y"]))
+    params = LogSvParams(sigma0=0.4, theta=0.35, kappa1=2.0, kappa2=3.0, beta=-0.4, volvol=0.9)
+
+    def pde_case(key, pricer, prm, grid_of=None):
+        res = pricer.price_chain_detailed(chain, prm)
+        put(f"{key}_prices", flat(res.prices))
+        put(f"{key}_diag", [v for e in res.expiries for v in
+                            (e.mass, e.normalized_forward, e.negative_mass, e.max_parity_error,
+                             e.boundary_mass.absolute_total)] +
+            [res.peak_negative_mass, len(res.steps)])
+        clamped = [d.jump_clamped_mass for d in res.steps if d.jump_clamped_mass is not None]
+        put(f"{key}_clamped", [float(np.sum(clamped)) if clamped else 0.0])
+
+    # unit leverage: the LSV path reproduces the plain LogSV solve
+    pde_case("lsv_unit", LogSvPdePricer(steps_per_interval=[40, 24]), LSVModel.from_params(params))
+    # backbone only, default grid with first/last loadings
+    prm = LogSvParams(sigma0=0.4, theta=0.35, kappa1=2.0, kappa2=3.0, beta=-0.4, volvol=0.9)
+    prm.set_vol_backbone(pd.Series([1.15, 0.9, 1.05], index=[0.1, 0.5, 2.0]))
+    lsv = LSVModel.from_params(prm)
+    first, last = chain.ttms[0], chain.ttms[-1]
+    knots = lsv.time_knots
+    ends = np.union1d(knots[(knots > 0) & (knots < last)], [first, last])
+    loadings = np.array([lsv.max_return_loading(t) for t in ends])
+    g = _default_grid(lsv.dynamics.params, chain, loadings.max(), None,
+                      first_return_loading=loadings[ends <= first].max())
+    put("lsv_backbone_grid", np.r_[g.x.nodes, g.y.nodes])
+    pde_case("lsv_backbone", LogSvPdePricer(steps_per_interval=[32, 24]), lsv)
+    # time-dependent leverage surface with backbone on an explicit grid
+    lev = LeverageSurface(np.array([0.1, 0.5, 1.0]), Grid1D.uniform(-1.5, 1.5, 7),
+                          np.array([[1.25, 1.15, 1.05, 1.0, 0.96, 0.93, 0.9],
+                                    [1.2, 1.1, 1.03, 1.0, 0.97, 0.95, 0.93],
+                                    [1.15, 1.08, 1.02, 1.0, 0.98, 0.96, 0.95]]))
+    grid = TensorGrid2D(Grid1D.concentrated(-2.0, 2.0, 81, 0.0, 0.2),
+                        Grid1D.concentrated(0.0, 2.0, 51, 0.4, 0.1))
+    pde_case("lsv_surface", LogSvPdePricer(grid=grid, steps_per_interval=20, quadratic_start=False),
+             LSVModel.from_params(prm, lev))
+    # fixed log-forward jump with the jump-extended default grid
+    jumpy = LSVModel.from_params(params, jump=FixedLogForwardJump(intensity=0.8, jump_size=-0.15))
+    g = _default_grid(params, chain, 1.0, jumpy.jump)
+    put("lsv_jump_grid", np.r_[g.x.nodes, g.y.nodes])
+    pde_case("lsv_jump", LogSvPdePricer(steps_per_interval=[32, 24]), jumpy)
+
+    # parametric local-volatility formulas and a surface built from them
+    x = np.array([-0.8, -0.2, 0.0, 0.3, 0.9])
+    formulas = {
+        "flat": ParametricLocalVolFormula(LocalVolFamily.FLAT, (0.25,)),
+        "skew": ParametricLocalVolFormula(LocalVolFamily.SKEW, (0.25, -2.0), weight=0.3),
+        "smile": ParametricLocalVolFormula(LocalVolFamily.SMILE, (0.2, 1.5)),
+        "product": ParametricLocalVolFormula(LocalVolFamily.PRODUCT, (0.22, -1.5, 1.2)),
+        "wing": ParametricLocalVolFormula(LocalVolFamily.WING, (0.2, -0.1, 0.15, 0.3, 0.1)),
+    }
+    for name, f in formulas.items():
+        put(f"plv_{name}", np.r_[f.evaluate(x), f.half_variance(x)])
+    lv_axis = Grid1D.uniform(-1.0, 1.0, 9)
+    lv = LocalVolSurface.from_parametric_slices(np.array([0.5, 1.0]), lv_axis,
+                                                (formulas["skew"], formulas["product"]))
+    put("plv_surface", lv.values)
+    chain3 = OptionChain(ttms=np.array([0.5, 1.0]), forwards=np.array([100.0, 101.0]),
+                         discfactors=np.array([0.98, 0.95]),
+                         strikes_ttms=(np.array([80.0, 100.0, 120.0]), np.array([75.0, 101.0, 130.0])),
+                         optiontypes_ttms=(np.array(["P", "C", "C"]), np.array(["P", "C", "C"])),
+                         ids=np.array(["6m", "1y"]))
+    res = LocalVolPdePricer(steps_per_interval=40).price_chain_detailed(chain3, lv)
+    put("plv_prices", flat(res.prices))
+
+
 if __name__ == "__main__":
     section, path = sys.argv[1], sys.argv[2]
     with open(path, "w") as OUT:
         {"core": section_core, "controlled": section_controlled, "calib": section_calib,
-         "prepared": section_prepared, "pde": section_pde, "jumps": section_jumps}[section]()
+         "prepared": section_prepared, "pde": section_pde, "jumps": section_jumps,
+         "lsv": section_lsv}[section]()
     print(f"wrote section {section} to {path}")

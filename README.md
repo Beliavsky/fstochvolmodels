@@ -6,7 +6,7 @@ A Fortran translation of the core of [StochVolModels](https://github.com/ArturSe
 by Artur Sepp (MIT License). It covers pricing, simulation and calibration for the
 Karasinski–Sepp log-normal stochastic volatility model with quadratic drift (LogSV), with the
 Heston model as a benchmark, and the generic finite-difference PDE solvers with the LogSV and
-local-volatility PDE pricers. The package builds with the [Fortran Package Manager](https://fpm.fortran-lang.org).
+local-volatility PDE pricers, including local-stochastic volatility (LSV). The package builds with the [Fortran Package Manager](https://fpm.fortran-lang.org).
 
 Reference: A. Sepp and P. Rakhmonov (2024), *Log-normal stochastic volatility model with quadratic
 drift*, International Journal of Theoretical and Applied Finance 26(8), 2450003. Equation numbers in
@@ -72,6 +72,17 @@ pde%steps_per_interval = [128]                   ! default grid; set pde%grid an
 res = pde%price_chain_detailed(chain, params)    ! res%prices, res%implied_vols, res%expiries, res%steps
 ```
 
+The same pricer takes an LSV model: LogSV with a leverage surface L(t, x), the parameters' vol
+backbone and an optional fixed log-forward jump. `lsv_mc_price_chain` prices it by Monte Carlo:
+
+```fortran
+type(lsv_model_t) :: lsv
+lsv = new_lsv_model(params, new_leverage_surface(times, grid1d_uniform(-1.5_dp, 1.5_dp, 7), values), &
+                    fixed_log_forward_jump_t(intensity=0.5_dp, jump_size=-0.1_dp))
+res = pde%price_chain_detailed(chain, lsv)
+mc = lsv_mc_price_chain(chain, lsv, lsv_mc_config_t(paths=50000, steps_per_year=180))
+```
+
 Per-maturity arrays (numba `List[np.ndarray]` in Python) are `type(vec_t)` arrays with an
 allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`, `'IC'` and `'IP'`.
 
@@ -99,9 +110,10 @@ allocatable component `v(:)`. Option types are the character codes `'C'`, `'P'`,
 | `svm_mc_payoffs` | `utils/mc_payoffs.py` |
 | `svm_pde_grids`, `svm_pde_tridiagonal` | `pde_solvers/grids.py`, `pde_solvers/tridiagonal.py` |
 | `svm_pde_1d` | `pde_solvers/{coefficients,boundaries,operators_1d,diagnostics,solver_1d,_prepared_forward}.py`: theta scheme with weighted-adjoint forward densities |
-| `svm_pde_2d` | `pde_solvers/{operators_2d,adi,solver_2d}.py`: Douglas, Craig�Sneyd and Hundsdorfer�Verwer ADI |
+| `svm_pde_2d` | `pde_solvers/{operators_2d,adi,solver_2d}.py`: Douglas, Craig–Sneyd and Hundsdorfer–Verwer ADI |
 | `svm_pde_jumps` | `pde_solvers/{jumps,exponential_jumps,compound_poisson,poisson}.py`: translations, exponential marks, Poisson splitting |
-| `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surface and coefficients) |
+| `svm_lsv` | `models/lsv/{model,propagation,simulation}.py`, `pricers/lsv_mc_pricer.py`: leverage surfaces, backbone, fixed log-forward jumps, PDE propagation and Monte Carlo |
+| `svm_pde_pricers` | `pricers/logsv_pde_pricer.py`, `pricers/local_vol_pde_pricer.py`, `models/logsv/coefficients.py`, `models/lsv/local_vol.py` (surfaces, parametric formulas and coefficients) |
 | `svm_optimize` | `scipy.optimize.minimize(method='SLSQP')`, using Jacob Williams' SLSQP |
 | `stochvolmodels` | umbrella module |
 
@@ -133,6 +145,11 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   Python bit for bit in most cases and otherwise to about 1e-14. So do the jump operators and the
   solvers with exponential or fixed-size jumps, the LogSV PDE prices and default grid, and the
   local-volatility prices.
+* **LSV:** leverage surfaces, model queries and coefficients match Python exactly. LSV PDE prices
+  with a leverage surface, a backbone or a fixed jump, and their default grids, agree to about
+  1e-15, as do the parametric local-volatility formulas and prices. The Monte Carlo engine uses
+  this package's generator rather than numpy's PCG64, so it is checked statistically against the
+  PDE.
 * **Monte Carlo:** fixed-random LogSV prices and seeded Heston Euler and QE-M paths agree to
   machine precision.
 * **Calibration:** the README Bitcoin LogSV fit with `fourier={}` reproduces Python's parameters
@@ -140,12 +157,12 @@ written by the Python package itself through `tools/gen_reference.py` and compar
   lies on the Feller boundary in a valley that is flat in kappa, where both fits have the same
   objective value to 1e-11.
 
-**`test_stochvolmodels`** holds 37 self-contained checks: the quickstart values, the Heston benchmark
+**`test_stochvolmodels`** holds 40 self-contained checks: the quickstart values, the Heston benchmark
 on the legacy grid and with controlled quadrature, a bit-level match with the Python simulation
 kernel, Fourier against Monte Carlo, put–call parity, measures, densities, the backbone and the
-calibration modes.
+calibration modes, and LSV Monte Carlo against the LSV PDE.
 
-To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps} OUTPUT`
+To regenerate the references, run `python tools/gen_reference.py {core|controlled|calib|prepared|pde|jumps|lsv} OUTPUT`
 with the StochVolModels source on `PYTHONPATH`. The `calib` section takes tens of minutes in
 Python.
 
@@ -154,8 +171,6 @@ Python.
 * The semi-analytic fixed-point and stiff BDF options of the affine-expansion ODE solver.
 * In prepared-grid queries, a `fourier` argument replaces all preparation premium tolerances;
   Python merges only the keys given.
-* The LSV leverage-surface path of `LogSvPdePricer` (`LSVModel`, including fixed log-forward
-  jumps and LogSV vol backbones), and the PDE-based parametric local-volatility formulas.
 * Rough LogSV, regime-switching LogSV, LSV and Dupire fitters, factor HJM rates,
   Hawkes jump-diffusion, t-distribution and inverse-gamma pricers, TGARCH, basket models,
   estimation and forecasting, products (accumulators, reverse convertibles), plotting, data

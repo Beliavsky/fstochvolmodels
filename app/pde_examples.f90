@@ -1,6 +1,6 @@
 !> Finite-difference PDE examples with analytic or Fourier checks
 !> (examples/pde_solvers/run_theta_1d.py, run_adi_2d.py, examples/docs/pde_solvers.py and
-!> examples/pricers/run_{logsv,local_vol}_pde_pricer.py).
+!> examples/pricers/run_{logsv,local_vol}_pde_pricer.py), and an LSV model priced by PDE and Monte Carlo.
 program pde_examples
    use stochvolmodels
    implicit none
@@ -10,6 +10,7 @@ program pde_examples
    call heat_2d()
    call logsv_short_expiry()
    call local_vol_flat_surface()
+   call lsv_pde_vs_mc()
 
 contains
 
@@ -134,5 +135,42 @@ contains
       write (*, '(a,f9.5,a,f9.5,a,f7.4,a)') 'local-vol ATM call ', res%prices(1)%v(1), ', Black ', black, &
          ', implied vol ', 100.0_dp*res%implied_vols(1)%v(1), '%'
    end subroutine local_vol_flat_surface
+
+   !> LSV model with a leverage skew, a vol backbone and a fixed downward jump: implied vols
+   !> by the forward PDE and by Monte Carlo with 95% confidence bounds on the price
+   subroutine lsv_pde_vs_mc()
+      type(logsv_params_t) :: params
+      type(leverage_surface_t) :: lev
+      type(lsv_model_t) :: model
+      type(option_chain_t) :: chain
+      type(logsv_pde_pricer_t) :: pricer
+      type(logsv_pde_result_t) :: pde
+      type(lsv_mc_result_t) :: mc
+      integer :: i, j
+      params = logsv_params(sigma0=0.4_dp, theta=0.35_dp, kappa1=2.0_dp, kappa2=3.0_dp, beta=-0.4_dp, volvol=0.9_dp)
+      call params%set_vol_backbone([0.1_dp, 0.5_dp, 2.0_dp], [1.15_dp, 0.9_dp, 1.05_dp])
+      lev = new_leverage_surface([0.1_dp, 0.5_dp, 1.0_dp], grid1d_uniform(-1.5_dp, 1.5_dp, 7), &
+                                 transpose(reshape([1.25_dp, 1.15_dp, 1.05_dp, 1.0_dp, 0.96_dp, 0.93_dp, 0.9_dp, &
+                                                    1.2_dp, 1.1_dp, 1.03_dp, 1.0_dp, 0.97_dp, 0.95_dp, 0.93_dp, &
+                                                    1.15_dp, 1.08_dp, 1.02_dp, 1.0_dp, 0.98_dp, 0.96_dp, 0.95_dp], [7, 3])))
+      model = new_lsv_model(params, lev, fixed_log_forward_jump_t(intensity=0.5_dp, jump_size=-0.1_dp))
+      chain = new_option_chain([0.25_dp, 1.0_dp], [100.0_dp, 100.0_dp], &
+                               [vec_t([80.0_dp, 90.0_dp, 100.0_dp, 110.0_dp, 120.0_dp]), &
+                                vec_t([70.0_dp, 85.0_dp, 100.0_dp, 115.0_dp, 140.0_dp])], &
+                               [cvec_t(['P ', 'P ', 'C ', 'C ', 'C ']), cvec_t(['P ', 'P ', 'C ', 'C ', 'C '])])
+      pricer%steps_per_interval = [96]
+      pde = pricer%price_chain_detailed(chain, model)
+      mc = lsv_mc_price_chain(chain, model, lsv_mc_config_t(paths=50000, steps_per_year=180, seed=7))
+      write (*, '(/,a)') 'LSV (leverage, backbone, jump): implied vol % by PDE and Monte Carlo'
+      write (*, '(a)') '   ttm  strike    PDE IV     MC IV   PDE price  MC 95% interval'
+      do i = 1, size(chain%ttms)
+         do j = 1, size(chain%strikes_ttms(i)%v)
+            write (*, '(f6.2,f8.1,2f10.3,f12.5,a,f9.5,a,f9.5,a)') chain%ttms(i), chain%strikes_ttms(i)%v(j), &
+               100.0_dp*pde%implied_vols(i)%v(j), 100.0_dp*mc%implied_vols(i)%v(j), pde%prices(i)%v(j), &
+               '  [', mc%expiries(i)%price_lower(j), ',', mc%expiries(i)%price_upper(j), ']'
+         end do
+      end do
+      write (*, '(a,2f12.8)') 'PDE mass at the expiries ', pde%expiries%mass
+   end subroutine lsv_pde_vs_mc
 
 end program pde_examples

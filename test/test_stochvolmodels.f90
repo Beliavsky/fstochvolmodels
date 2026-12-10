@@ -21,6 +21,7 @@ program test_stochvolmodels
    call test_gmm_and_varswap()
    call test_backbone()
    call test_calibration_modes()
+   call test_lsv_mc_vs_pde()
 
    write (*, '(/,a,i0,a,i0,a)') 'tests passed: ', n_pass, ', failed: ', n_fail
    if (n_fail > 0) error stop 1
@@ -364,5 +365,44 @@ contains
       e0 = sum((flatten(v0) - mids)**2); e1 = sum((flatten(v1) - mids)**2)
       call check('Monte Carlo engine calibration reduces the IV error', e1 < e0, fmt([e0, e1]))
    end subroutine test_calibration_modes
+
+   !> LSV Monte Carlo (leverage surface, backbone, fixed jump) against the LSV forward PDE
+   subroutine test_lsv_mc_vs_pde()
+      type(logsv_params_t) :: params
+      type(leverage_surface_t) :: lev
+      type(lsv_model_t) :: model
+      type(option_chain_t) :: chain
+      type(logsv_pde_pricer_t) :: lp
+      type(vec_t), allocatable :: pde(:)
+      type(lsv_mc_result_t) :: mc
+      real(dp) :: worst, z
+      integer :: i
+      params = logsv_params(0.4_dp, 0.35_dp, 2.0_dp, 3.0_dp, -0.4_dp, 0.9_dp)
+      call params%set_vol_backbone([0.1_dp, 0.5_dp, 2.0_dp], [1.15_dp, 0.9_dp, 1.05_dp])
+      lev = new_leverage_surface([0.1_dp, 0.5_dp, 1.0_dp], grid1d_uniform(-1.5_dp, 1.5_dp, 7), &
+                                 transpose(reshape([1.25_dp, 1.15_dp, 1.05_dp, 1.0_dp, 0.96_dp, 0.93_dp, 0.9_dp, &
+                                                    1.2_dp, 1.1_dp, 1.03_dp, 1.0_dp, 0.97_dp, 0.95_dp, 0.93_dp, &
+                                                    1.15_dp, 1.08_dp, 1.02_dp, 1.0_dp, 0.98_dp, 0.96_dp, 0.95_dp], [7, 3])))
+      model = new_lsv_model(params, lev, fixed_log_forward_jump_t(intensity=0.5_dp, jump_size=-0.1_dp))
+      chain = new_option_chain([0.25_dp, 1.0_dp], [100.0_dp, 102.0_dp], [vec_t([85.0_dp, 100.0_dp, 115.0_dp]), &
+                               vec_t([70.0_dp, 100.0_dp, 140.0_dp])], [cvec_t(['P ', 'C ', 'C ']), &
+                               cvec_t(['P ', 'P ', 'C '])], discfactors=[0.99_dp, 0.96_dp])
+      lp = logsv_pde_pricer_t(steps_per_interval=[64])
+      pde = lp%price_chain(chain, model)
+      mc = lsv_mc_price_chain(chain, model, lsv_mc_config_t(paths=40000, steps_per_year=180, seed=3), invert=.false.)
+      worst = 0.0_dp
+      do i = 1, 2
+         worst = max(worst, maxval(abs(mc%prices(i)%v - pde(i)%v)/(mc%standard_errors(i)%v + 0.002_dp)))
+      end do
+      write (*, '(a,f6.2)') '   LSV MC vs PDE: worst |diff|/(se + 0.002) = ', worst
+      call check('LSV Monte Carlo prices within MC error of the LSV PDE', worst < 4.0_dp)
+      z = 0.0_dp
+      do i = 1, 2
+         z = max(z, abs(mc%expiries(i)%forward_mean - chain%forwards(i))/mc%expiries(i)%forward_standard_error)
+      end do
+      call check('LSV Monte Carlo forward is a martingale with the jump compensator', z < 4.0_dp)
+      call check('LSV Monte Carlo shock correlation', &
+                 abs(mc%paths%diffusion_shock_correlation - mc%paths%expected_shock_correlation) < 0.01_dp)
+   end subroutine test_lsv_mc_vs_pde
 
 end program test_stochvolmodels

@@ -7,8 +7,12 @@
 !>   or level coordinates, propagated by the 1-D theta scheme with implicit Euler
 !>   start-up half steps (pricers/local_vol_pde_pricer.py, models/lsv/local_vol.py).
 !>
-!> The LSV leverage surfaces and fixed log-forward jumps of LogSvPdePricer are not
-!> translated; a LogSV vol backbone requires LSVModel in Python and is rejected here.
+!> * Parametric local-volatility formulas in log moneyness (models/lsv/local_vol.py:
+!>   ParametricLocalVolFormula, LocalVolSurface.from_parametric_slices).
+!>
+!> The LogSV pricer also takes an lsv_model_t (svm_lsv): leverage surfaces, vol backbones and
+!> fixed log-forward jumps, propagated bucket by bucket. A LogSV vol backbone must be
+!> passed through new_lsv_model, as in Python.
 !> Original Python code Copyright (c) 2024 Artur Sepp, MIT License.
 module svm_pde_pricers
    use svm_kinds, only: dp, is_finite
@@ -21,11 +25,30 @@ module svm_pde_pricers
                          pde1d_solver_t, pde_solution_1d_t, pde_diagnostics_t, pair_natural, boundary_pair_t
    use svm_pde_2d, only: pde2d_coefficients_t, coefficient_provider_2d_t, boundary_set_2d_t, adi_config_t, &
                          pde2d_adi_solver_t, pde_solution_2d_t, pde_diagnostics_2d_t, finalize_coefficients_2d
+   use svm_pde_jumps, only: poisson_isf
+   use svm_lsv, only: lsv_model_t, fixed_log_forward_jump_t, jump_compensator, interval_time_grid, lsv_advance, &
+                      unique_sorted
    implicit none
    private
 
    !> coordinates of a local-volatility law
    integer, parameter, public :: COORD_LOG_FORWARD = 1, COORD_LEVEL = 2
+
+   !> parametric local-volatility families; parameters are (atm) for FLAT, (scale, skew) for
+   !> SKEW, (atm, smile) for SMILE, (scale, skew, smile) for PRODUCT and
+   !> (atm, skew, smile, put_wing, call_wing) for WING
+   integer, parameter, public :: LV_FLAT = 1, LV_SKEW = 2, LV_SMILE = 3, LV_PRODUCT = 4, LV_WING = 5
+
+   !> ParametricLocalVolFormula: local volatility of log moneyness; weight shapes the skew factor
+   type, public :: parametric_local_vol_t
+      integer :: family = LV_FLAT
+      real(dp), allocatable :: parameters(:)
+      real(dp) :: weight = 0.2_dp
+   contains
+      procedure :: raw_evaluate => plv_raw_evaluate
+      procedure :: evaluate => plv_evaluate
+      procedure :: half_variance => plv_half_variance
+   end type parametric_local_vol_t
 
    !> undiscounted LogSV generator of (log(S/F), sigma) under the money-market measure
    !> (LogSvPdeCoefficients), or with eta loading and either measure (LogSvCoefficientProvider)
@@ -61,8 +84,10 @@ module svm_pde_pricers
       type(adi_config_t) :: adi = adi_config_t(theta=1.0_dp)
       logical :: quadratic_start = .true.
    contains
-      procedure :: price_chain => logsv_pde_price_chain
-      procedure :: price_chain_detailed => logsv_pde_price_chain_detailed
+      procedure, private :: logsv_pde_price_chain, lsv_pde_price_chain
+      procedure, private :: logsv_pde_price_chain_detailed, lsv_pde_price_chain_detailed
+      generic :: price_chain => logsv_pde_price_chain, lsv_pde_price_chain
+      generic :: price_chain_detailed => logsv_pde_price_chain_detailed, lsv_pde_price_chain_detailed
    end type logsv_pde_pricer_t
 
    !> positive local volatilities values(i_time, i_space): row i applies through times(i)
@@ -102,6 +127,7 @@ module svm_pde_pricers
    end type local_vol_pde_pricer_t
 
    public :: logsv_pde_default_grid, interval_time_grid, new_local_vol_surface, local_vol_default_grid, np_interp
+   public :: new_parametric_local_vol, local_vol_surface_from_parametric_slices
 
 contains
 
@@ -113,17 +139,6 @@ contains
       rint = anint(x)
       if (abs(x - aint(x)) == 0.5_dp) rint = 2.0_dp*anint(0.5_dp*x)
    end function rint
-
-   !> sorted values with duplicates removed (numpy.unique of a sorted vector)
-   function unique_sorted(x) result(u)
-      real(dp), intent(in) :: x(:)
-      real(dp), allocatable :: u(:)
-      integer :: i
-      u = x(1:1)
-      do i = 2, size(x)
-         if (x(i) /= u(size(u))) u = [u, x(i)]
-      end do
-   end function unique_sorted
 
    !> numpy.interp of one point
    pure real(dp) function np_interp(x, xp, fp) result(y)
@@ -146,20 +161,6 @@ contains
          end if
       end if
    end function np_interp
-
-   !> time grid of one expiry interval: quadratic from the initial point mass, else uniform
-   function interval_time_grid(start, end, steps, quadratic_start) result(times)
-      real(dp), intent(in) :: start, end
-      integer, intent(in) :: steps
-      logical, intent(in) :: quadratic_start
-      real(dp), allocatable :: times(:)
-      if (quadratic_start .and. start == 0.0_dp) then
-         times = end*linspace(0.0_dp, 1.0_dp, steps + 1)**2
-      else
-         times = linspace(start, end, steps + 1)
-      end if
-      times = unique_sorted(times)
-   end function interval_time_grid
 
    !> discounted call/put values of a law with quadrature weights on the underlying nodes
    subroutine project_payoffs(weights, underlying, forward, discount, strikes, types, prices)
@@ -220,15 +221,18 @@ contains
       call finalize_coefficients_2d(coefficients)
    end subroutine logsv_coefficients_evaluate
 
-   !> mesh containing (0, sigma0) and every quoted strike (_default_grid without jumps)
-   function logsv_pde_default_grid(params, chain, return_loading, first_return_loading) result(grid)
+   !> mesh containing (0, sigma0) and every quoted strike (_default_grid); an active fixed
+   !> log-forward jump widens the x domain by the drift and the count tail displacement
+   function logsv_pde_default_grid(params, chain, return_loading, first_return_loading, jump) result(grid)
       type(logsv_params_t), intent(in) :: params
       type(option_chain_t), intent(in) :: chain
       real(dp), intent(in), optional :: return_loading, first_return_loading
+      type(fixed_log_forward_jump_t), intent(in), optional :: jump
       type(tensor_grid2d_t) :: grid
       type(grid1d_t) :: x
       real(dp) :: loading, first_loading, scale, first_stdev, last_stdev, wing, width, first_span, last_span
-      real(dp) :: upper, sigma_scale, low_span, high_span
+      real(dp) :: upper, sigma_scale, low_span, high_span, lower_x, upper_x, maturity, count_mean, count, drift
+      real(dp) :: displacement, comp
       real(dp), allocatable :: coords(:), sigma(:)
       integer :: i, half_intervals, n_left, n
       loading = 1.0_dp
@@ -244,10 +248,25 @@ contains
          wing = max(wing, maxval(abs(log(chain%strikes_ttms(i)%v) - log(chain%forwards(i)))))
       end do
       width = max(8.0_dp*last_stdev, 1.25_dp*wing)
-      first_span = 2.0_dp*asinh(width/first_stdev)
-      last_span = 2.0_dp*asinh(width/last_stdev)
+      lower_x = -width
+      upper_x = width
+      if (present(jump)) then
+         if (jump%intensity > 0.0_dp .and. jump%jump_size /= 0.0_dp) then
+            maturity = chain%ttms(n)
+            comp = jump_compensator(jump)
+            ! cover count tails under both the probability and forward-moment weights
+            count_mean = maturity*max(jump%intensity, jump%intensity - comp)
+            count = max(1.0_dp, real(poisson_isf(1.0e-10_dp, count_mean), dp))
+            drift = maturity*comp
+            displacement = count*jump%jump_size
+            lower_x = lower_x + min(0.0_dp, drift) + min(0.0_dp, displacement)
+            upper_x = upper_x + max(0.0_dp, drift) + max(0.0_dp, displacement)
+         end if
+      end if
+      first_span = asinh(-lower_x/first_stdev) + asinh(upper_x/first_stdev)
+      last_span = asinh(-lower_x/last_stdev) + asinh(upper_x/last_stdev)
       half_intervals = ceiling(60.0_dp*(first_span/last_span))
-      x = grid1d_concentrated(-width, width, 2*half_intervals + 1, 0.0_dp, first_stdev)
+      x = grid1d_concentrated(lower_x, upper_x, 2*half_intervals + 1, 0.0_dp, first_stdev)
       upper = 8.0_dp*scale
       sigma_scale = 0.25_dp*params%sigma0
       low_span = asinh(params%sigma0/sigma_scale)
@@ -284,36 +303,21 @@ contains
       type(pde_solution_2d_t) :: law
       type(boundary_set_2d_t) :: bounds
       integer, allocatable :: counts(:)
-      real(dp), allocatable :: times(:), seg(:), weights(:), relative_spot(:), parity(:)
-      real(dp) :: start, f, d, mass, moment
+      real(dp), allocatable :: times(:), seg(:)
+      real(dp) :: start
       integer :: i, n
       call check_vanillas(chain)
       n = size(chain%ttms)
-      if (allocated(self%steps_per_interval)) then
-         if (size(self%steps_per_interval) == 1) then
-            allocate (counts(n))
-            counts = self%steps_per_interval(1)
-         else
-            if (size(self%steps_per_interval) /= n) error stop 'steps_per_interval must have one count per expiry'
-            counts = self%steps_per_interval
-         end if
-      else
-         allocate (counts(n))
-         counts = 128
-      end if
-      if (any(counts < 1)) error stop 'steps_per_interval must contain positive integers'
+      counts = step_counts(self, n)
       if (params%has_backbone()) &
-         error stop 'LogSV PDE pricing with a vol backbone requires the LSV model, which is not translated'
+         error stop 'for vol backbone term structures pass new_lsv_model(params) to the LogSV PDE pricer'
       if (params%kappa2 < params%beta) error stop 'Q_MMA requires the true-martingale condition kappa2 >= beta'
       if (self%has_grid) then
          grid = self%grid
       else
          grid = logsv_pde_default_grid(params, chain)
       end if
-      if (.not. (grid%x%nodes(1) < 0.0_dp .and. 0.0_dp < grid%x%nodes(grid%nx()) .and. &
-                 0.0_dp <= grid%y%nodes(1) .and. grid%y%nodes(1) < params%sigma0 .and. &
-                 params%sigma0 < grid%y%nodes(grid%ny()))) &
-         error stop 'initial (0, sigma0) must be interior, with nonnegative volatility'
+      call check_initial_state(grid, params%sigma0)
       times = [0.0_dp]
       start = 0.0_dp
       do i = 1, n
@@ -328,10 +332,54 @@ contains
       solver%config = self%adi
       law = solver%solve(grid, provider, bounds, PDE_FORWARD, times, grid%project_delta(0.0_dp, params%sigma0), &
                          save_times=chain%ttms)
+      call project_states(chain, grid, law%saved_values, law%saved_times, law%diagnostics, invert, res)
+   end function logsv_pde_price_chain_detailed
+
+   !> positive step counts per expiry interval from steps_per_interval (default 128)
+   function step_counts(self, n) result(counts)
+      class(logsv_pde_pricer_t), intent(in) :: self
+      integer, intent(in) :: n
+      integer, allocatable :: counts(:)
+      if (allocated(self%steps_per_interval)) then
+         if (size(self%steps_per_interval) == 1) then
+            allocate (counts(n))
+            counts = self%steps_per_interval(1)
+         else
+            if (size(self%steps_per_interval) /= n) error stop 'steps_per_interval must have one count per expiry'
+            counts = self%steps_per_interval
+         end if
+      else
+         allocate (counts(n))
+         counts = 128
+      end if
+      if (any(counts < 1)) error stop 'steps_per_interval must contain positive integers'
+   end function step_counts
+
+   subroutine check_initial_state(grid, sigma0)
+      type(tensor_grid2d_t), intent(in) :: grid
+      real(dp), intent(in) :: sigma0
+      if (.not. (grid%x%nodes(1) < 0.0_dp .and. 0.0_dp < grid%x%nodes(grid%nx()) .and. &
+                 0.0_dp <= grid%y%nodes(1) .and. grid%y%nodes(1) < sigma0 .and. &
+                 sigma0 < grid%y%nodes(grid%ny()))) &
+         error stop 'initial (0, sigma0) must be interior, with nonnegative volatility'
+   end subroutine check_initial_state
+
+   !> project raw payoffs and diagnostics from the joint laws states(:, :, i) at the expiries
+   subroutine project_states(chain, grid, states, state_times, steps, invert, res)
+      type(option_chain_t), intent(in) :: chain
+      type(tensor_grid2d_t), intent(in) :: grid
+      real(dp), intent(in) :: states(:, :, :), state_times(:)
+      type(pde_diagnostics_2d_t), intent(in) :: steps(:)
+      logical, intent(in), optional :: invert
+      type(logsv_pde_result_t), intent(out) :: res
+      real(dp), allocatable :: weights(:), relative_spot(:), parity(:)
+      real(dp) :: f, d, mass, moment
+      integer :: i, n
+      n = size(chain%ttms)
       relative_spot = exp(grid%x%nodes)
       allocate (res%prices(n), res%expiries(n), res%boundary_mass(n))
       do i = 1, n
-         weights = grid%marginalize_y(law%saved_values(:, :, i))*grid%x%weights
+         weights = grid%marginalize_y(states(:, :, i))*grid%x%weights
          f = chain%forwards(i)
          d = chain%discfactors(i)
          call project_payoffs(weights, f*relative_spot, f, d, chain%strikes_ttms(i)%v, chain%optiontypes_ttms(i)%v, &
@@ -339,16 +387,77 @@ contains
          mass = sum(weights)
          moment = dot_product(weights, relative_spot)
          parity = d*(f*(moment - 1.0_dp) - chain%strikes_ttms(i)%v*(mass - 1.0_dp))
-         res%expiries(i) = pde_expiry_t(law%saved_times(i), mass, moment, &
-                                        -grid%integrate(min(law%saved_values(:, :, i), 0.0_dp)), maxval(abs(parity)))
-         res%boundary_mass(i) = grid%boundary_mass(law%saved_values(:, :, i))
+         res%expiries(i) = pde_expiry_t(state_times(i), mass, moment, &
+                                        -grid%integrate(min(states(:, :, i), 0.0_dp)), maxval(abs(parity)))
+         res%boundary_mass(i) = grid%boundary_mass(states(:, :, i))
       end do
-      res%steps = law%diagnostics
+      res%steps = steps
       if (present(invert)) then
          if (.not. invert) return
       end if
       res%implied_vols = chain%compute_model_ivols_from_chain_data(res%prices)
-   end function logsv_pde_price_chain_detailed
+   end subroutine project_states
+
+   function lsv_pde_price_chain(self, chain, params) result(prices)
+      class(logsv_pde_pricer_t), intent(in) :: self
+      type(option_chain_t), intent(in) :: chain
+      type(lsv_model_t), intent(in) :: params
+      type(vec_t), allocatable :: prices(:)
+      type(logsv_pde_result_t) :: r
+      r = self%price_chain_detailed(chain, params, invert=.false.)
+      prices = r%prices
+   end function lsv_pde_price_chain
+
+   !> LSV path: leverage surface, backbone and fixed log-forward jump; each leverage or
+   !> backbone knot splits the integration and receives the interval's step count
+   function lsv_pde_price_chain_detailed(self, chain, params, invert) result(res)
+      class(logsv_pde_pricer_t), intent(in) :: self
+      type(option_chain_t), intent(in) :: chain
+      type(lsv_model_t), intent(in) :: params
+      logical, intent(in), optional :: invert
+      type(logsv_pde_result_t) :: res
+      type(tensor_grid2d_t) :: grid
+      type(pde2d_adi_solver_t) :: solver
+      type(pde_diagnostics_2d_t), allocatable :: steps(:)
+      integer, allocatable :: counts(:)
+      real(dp), allocatable :: knots(:), ends(:), loadings(:), states(:, :, :), values(:, :)
+      real(dp) :: first, last, time, first_loading
+      integer :: i, n
+      call check_vanillas(chain)
+      n = size(chain%ttms)
+      counts = step_counts(self, n)
+      if (self%has_grid) then
+         grid = self%grid
+      else
+         first = chain%ttms(1)
+         last = chain%ttms(n)
+         knots = params%time_knots()
+         ends = union_sorted(pack(knots, knots > 0.0_dp .and. knots < last), [first, last])
+         allocate (loadings(size(ends)))
+         do i = 1, size(ends)
+            loadings(i) = params%max_return_loading(ends(i))
+         end do
+         first_loading = maxval(loadings, mask=ends <= first)
+         if (params%has_jump) then
+            grid = logsv_pde_default_grid(params%params, chain, maxval(loadings), first_loading, params%jump)
+         else
+            grid = logsv_pde_default_grid(params%params, chain, maxval(loadings), first_loading)
+         end if
+      end if
+      call check_initial_state(grid, params%params%sigma0)
+      solver%config = self%adi
+      values = grid%project_delta(0.0_dp, params%params%sigma0)
+      time = 0.0_dp
+      allocate (states(grid%nx(), grid%ny(), n), steps(0))
+      do i = 1, n
+         call lsv_advance(params, grid, solver, time, values, chain%ttms(i), counts(i), self%quadratic_start, steps)
+         states(:, :, i) = values
+      end do
+      do i = 1, size(steps)
+         steps(i)%step_index = i - 1
+      end do
+      call project_states(chain, grid, states, chain%ttms, steps, invert, res)
+   end function lsv_pde_price_chain_detailed
 
    real(dp) function logsv_peak_negative(self)
       class(logsv_pde_result_t), intent(in) :: self
@@ -411,6 +520,93 @@ contains
       allocate (coefficients%discount(grid%size()))
       coefficients%discount = 0.0_dp
    end subroutine lv_provider_evaluate
+
+   !> ParametricLocalVolFormula with validated family, parameter count and weight in (0, 1)
+   function new_parametric_local_vol(family, parameters, weight) result(f)
+      integer, intent(in) :: family
+      real(dp), intent(in) :: parameters(:)
+      real(dp), intent(in), optional :: weight
+      type(parametric_local_vol_t) :: f
+      integer, parameter :: counts(5) = [1, 2, 2, 3, 5]
+      if (family < LV_FLAT .or. family > LV_WING) error stop 'family must be a local-volatility family'
+      if (size(parameters) /= counts(family)) error stop 'parameter count does not match the local-volatility family'
+      if (.not. all(is_finite(parameters))) error stop 'local-volatility parameters must be finite'
+      f%family = family
+      f%parameters = parameters
+      if (present(weight)) f%weight = weight
+      if (.not. is_finite(f%weight) .or. .not. (0.0_dp < f%weight .and. f%weight < 1.0_dp)) &
+         error stop 'weight must be finite and in (0, 1)'
+   end function new_parametric_local_vol
+
+   pure function skew_factor(x, skew, weight) result(v)
+      real(dp), intent(in) :: x(:), skew, weight
+      real(dp) :: v(size(x))
+      v = 0.5_dp*((1.0_dp + weight) + (1.0_dp - weight)*tanh(((1.0_dp + weight)/(1.0_dp - weight))*(skew - 1.0_dp)*x))
+   end function skew_factor
+
+   pure function smile_factor(x, smile) result(v)
+      real(dp), intent(in) :: x(:), smile
+      real(dp) :: v(size(x))
+      v = sqrt(1.0_dp + (smile*x)**2)
+   end function smile_factor
+
+   !> the formula before validating positivity
+   function plv_raw_evaluate(self, log_moneyness) result(v)
+      class(parametric_local_vol_t), intent(in) :: self
+      real(dp), intent(in) :: log_moneyness(:)
+      real(dp) :: v(size(log_moneyness))
+      if (.not. all(is_finite(log_moneyness))) error stop 'log_moneyness must be finite'
+      associate (p => self%parameters, x => log_moneyness)
+         select case (self%family)
+         case (LV_FLAT)
+            v = p(1)
+         case (LV_SKEW)
+            v = p(1)*skew_factor(x, p(2), self%weight)
+         case (LV_SMILE)
+            v = p(1)*smile_factor(x, p(2))
+         case (LV_PRODUCT)
+            v = p(1)*skew_factor(x, p(2), self%weight)*smile_factor(x, p(3))
+         case default
+            v = p(1) + p(2)*x + p(3)*x*x + merge(p(4), p(5), x < 0.0_dp)*x**4
+         end select
+      end associate
+   end function plv_raw_evaluate
+
+   !> local volatility, rejecting non-positive values
+   function plv_evaluate(self, log_moneyness) result(v)
+      class(parametric_local_vol_t), intent(in) :: self
+      real(dp), intent(in) :: log_moneyness(:)
+      real(dp) :: v(size(log_moneyness))
+      v = self%raw_evaluate(log_moneyness)
+      if (.not. all(is_finite(v)) .or. any(v <= 0.0_dp)) &
+         error stop 'parametric local volatility must remain finite and strictly positive'
+   end function plv_evaluate
+
+   !> PDE half-variance coefficient 0.5 sigma^2
+   function plv_half_variance(self, log_moneyness) result(v)
+      class(parametric_local_vol_t), intent(in) :: self
+      real(dp), intent(in) :: log_moneyness(:)
+      real(dp) :: v(size(log_moneyness))
+      v = self%evaluate(log_moneyness)
+      v = 0.5_dp*v*v
+   end function plv_half_variance
+
+   !> LocalVolSurface.from_parametric_slices: one formula per maturity on a log-forward grid
+   function local_vol_surface_from_parametric_slices(times, grid, slices) result(s)
+      real(dp), intent(in) :: times(:)
+      type(grid1d_t), intent(in) :: grid
+      type(parametric_local_vol_t), intent(in) :: slices(:)
+      type(local_vol_surface_t) :: s
+      real(dp), allocatable :: values(:, :)
+      integer :: i
+      if (size(times) == 0) error stop 'times must be a nonempty vector'
+      if (size(slices) /= size(times)) error stop 'one parametric slice is required per time'
+      allocate (values(size(times), grid%size()))
+      do i = 1, size(times)
+         values(i, :) = slices(i)%evaluate(grid%nodes)
+      end do
+      s = new_local_vol_surface(times, grid, values, COORD_LOG_FORWARD)
+   end function local_vol_surface_from_parametric_slices
 
    !> log-spaced domain around the unit forward (or the initial level) wide enough for the
    !> largest bucket volatilities and the quoted strikes
